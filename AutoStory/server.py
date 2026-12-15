@@ -14,10 +14,42 @@ from autostory import __version__
 from autostory.runtime_state import reconcile_status,task_running
 from autostory.campaign import catalogue,coverage
 from autostory.dashboard import state as dashboard_state,cached_coverage
+from autostory.auto_jobs import RESULT_NAME as AUTO_RESULT_NAME,load_config as load_auto_config,save_config as save_auto_config
 
 TOKEN=secrets.token_urlsafe(24)
 LOCK=threading.Lock()
 PROCESS=None
+ACTIONS=frozenset(('refresh','scan','scan-current','scan-all','plan','run','run-all','resume-all','diagnose','fight','auto-jobs','run-current','run-pending','run-event','run-backlog'))
+CHAPTER=re.compile(r'[A-Z0-9]{1,8}(?:-[A-Z0-9]{1,8}){0,3}')
+
+def worker_extra_args(action,body):
+    """Extra worker options for one action. Only fight adds any.
+
+    The mode/times fields are ignored for every other action, so an old client
+    that sends them cannot change the command line it used before.
+    """
+    if action!='fight':return []
+    mode=body.get('mode','normal')
+    if mode!='normal':raise ValueError('代理作战本版只支持普通难度（mode=normal）')
+    times=body.get('times',1)
+    # bool 是 int 的子类，必须是精确的 int。
+    if type(times) is not int or not 1<=times<=99:
+        raise ValueError('代理作战次数必须是 1 到 99 的整数')
+    return ['--mode',mode,'--times',str(times)]
+
+def parse_action_request(body):
+    """Validate an /api/action body into (action,chapter,extra_args)."""
+    action=body.get('action')
+    if not isinstance(action,str) or action not in ACTIONS:raise ValueError('不支持的操作')
+    if action=='run-event':return action,'DS',[]
+    if action=='run-backlog':return action,'ALL',[]
+    if action=='fight' and 'chapter' not in body:
+        raise ValueError('代理作战需要关卡编号（chapter）')
+    chapter=body.get('chapter','ALL' if action=='auto-jobs' else 'DV')
+    if not isinstance(chapter,str) or not CHAPTER.fullmatch(chapter):raise ValueError('关卡前缀格式错误')
+    if action in ('run-pending','run-current') and body.get('chapter') not in catalogue()['profiles']:
+        raise ValueError('请明确选择目录中的章节')
+    return action,chapter,worker_extra_args(action,body)
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
@@ -49,6 +81,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=='/api/health':return self.send(200,{'application':'MAA-AutoStory','protocol':1,'version':__version__,
             'root':str(ROOT),'pid':__import__('os').getpid(),'frozen':bool(getattr(sys,'frozen',False)),'executable':sys.executable})
         if self.path=='/api/coverage':return self.send(200,cached_coverage()[1])
+        if self.path=='/api/auto-jobs':
+            return self.send(200,{'config':load_auto_config(),
+                                 'result':read_json(DATA/AUTO_RESULT_NAME,{})})
         if urlsplit(self.path).path=='/api/dashboard':
             revision,rows=cached_coverage()
             previous=parse_qs(urlsplit(self.path).query).get('revision',[''])[0]
@@ -69,7 +104,8 @@ class Handler(BaseHTTPRequestHandler):
         try:length=int(raw_length)
         except (TypeError,ValueError):return self.send(400,{'error':'无效请求'})
         if length<0:return self.send(400,{'error':'无效请求'})
-        if length>2048:return self.send(413,{'error':'请求过大'})
+        limit=16384 if self.path=='/api/auto-jobs' else 2048
+        if length>limit:return self.send(413,{'error':'请求过大'})
         try:body=json.loads(self.rfile.read(length))
         except Exception:return self.send(400,{'error':'无效请求'})
         if not isinstance(body,dict):return self.send(400,{'error':'无效请求'})
@@ -77,10 +113,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.path=='/api/stop':
                 (DATA/'STOP').write_text(now(),'utf-8')
                 return self.send(200,{'message':'停止信号已发送；MAA 会停止当前操作，游戏可能留在当前页面'})
+            if self.path=='/api/auto-jobs':
+                if PROCESS is not None and PROCESS.poll() is None:return self.send(409,{'error':'已有后台任务正在运行'})
+                if task_running(DATA):return self.send(409,{'error':'已有后台任务正在运行'})
+                try:config=save_auto_config(body)
+                except ValueError as error:return self.send(400,{'error':str(error)})
+                return self.send(200,{'message':'自动作业设置已保存','config':config})
             if self.path!='/api/action':return self.send(404,{'error':'not found'})
-            action=body.get('action');chapter=body.get('chapter','DV')
-            if action not in ('refresh','scan','scan-current','scan-all','plan','run','run-all','resume-all','diagnose'):return self.send(400,{'error':'不支持的操作'})
-            if not isinstance(chapter,str) or not re.fullmatch(r'[A-Z0-9]{1,8}(?:-[A-Z0-9]{1,8}){0,3}',chapter):return self.send(400,{'error':'关卡前缀格式错误'})
+            try:action,chapter,extra=parse_action_request(body)
+            except ValueError as error:return self.send(400,{'error':str(error)})
             # Busy/conflict paths must not delete STOP.  The worker compares
             # STOP mtime with this accepted timestamp, so an older marker is
             # reset for the new action while a STOP after acceptance still wins.
@@ -90,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
             try:out=(DATA/'worker.log').open('ab')
             except OSError:return self.send(500,{'error':'后台任务启动失败'})
             try:
-                PROCESS=subprocess.Popen(worker_command(action,'--chapter',chapter,'--accepted-ns',str(accepted_ns)),cwd=ROOT,
+                PROCESS=subprocess.Popen(worker_command(action,'--chapter',chapter,*extra,'--accepted-ns',str(accepted_ns)),cwd=ROOT,
                     stdout=out,stderr=out,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             except OSError:
                 return self.send(500,{'error':'后台任务启动失败'})

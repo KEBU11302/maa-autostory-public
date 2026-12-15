@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import http.client
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -23,12 +24,19 @@ def load_server(root):
         if name == 'autostory' or name.startswith('autostory.') or name == 'candidate_server':
             del sys.modules[name]
     sys.path.insert(0, str(root))
+    # Packaged regression runs install a meta-path loader for the shipped
+    # controller. The temporary server must instead see its own mocks and
+    # runtime, including the worker command and STOP path.
+    sys.meta_path.insert(0, importlib.machinery.PathFinder)
     try:
         spec = importlib.util.spec_from_file_location('candidate_server', root / 'server.py')
         module = importlib.util.module_from_spec(spec)
         sys.modules['candidate_server'] = module
         spec.loader.exec_module(module)
+        if module.ROOT.resolve() != root.resolve() or module.DATA.resolve() != (root / 'runtime').resolve():
+            raise RuntimeError('HTTP fixture did not bind to its isolated runtime')
     finally:
+        sys.meta_path.pop(0)
         sys.path.remove(str(root))
     return module
 

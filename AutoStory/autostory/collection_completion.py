@@ -11,6 +11,10 @@ from . import common, collection_index, collection_ocr
 from .activity_completion import _label
 
 
+class CollectionUnconfirmed(RuntimeError):
+    """The optional activity index could not be read. No battle is pending."""
+
+
 def tab_target(texts):
     anchors = (('默认进度', (685, 15, 795, 68)),
                ('奖励进度', (798, 15, 905, 68)),
@@ -81,7 +85,7 @@ def _same(a, b):
 
 def _require_selected(image, texts):
     if not selected(image, texts):
-        raise RuntimeError('活动完成进度列表未确认，未读取或点击活动卡片')
+        raise CollectionUnconfirmed('活动完成进度列表未确认，未读取或点击活动卡片')
 
 
 def observe_selected(nav, observation=None):
@@ -107,7 +111,7 @@ def observe_selected(nav, observation=None):
         ok, encoded = cv2.imencode('.png', image)
         if ok:(folder/f'{n}.png').write_bytes(encoded.tobytes())
         common.write_json(folder/f'{n}.json', {'texts': texts, 'header': header})
-    raise RuntimeError('活动完成进度列表未确认，未读取或点击活动卡片；证据：'+str(folder))
+    raise CollectionUnconfirmed('活动完成进度列表未确认，未读取或点击活动卡片；证据：'+str(folder))
 
 
 def _proof(base, readings, frames):
@@ -137,11 +141,11 @@ def collect(nav, profiles, max_pages=24):
     if tab_target(texts) is None:
         nav.stories(); image, texts = nav.observe()
         if not nav.click_text('乐章收录', texts, exact=True):
-            raise RuntimeError('统一章节列表入口未确认')
+            raise CollectionUnconfirmed('统一章节列表入口未确认')
         image, texts = nav.observe()
     target = tab_target(texts)
     if target is None:
-        raise RuntimeError('乐章收录进度选项未确认')
+        raise CollectionUnconfirmed('乐章收录进度选项未确认')
     if not selected(image, texts):
         # One confirmed tab click, followed by positive selection verification.
         nav.d.tap(target['x'], target['y'], 1.0)
@@ -159,7 +163,7 @@ def collect(nav, profiles, max_pages=24):
             top_confirmed = True; break
         nav.d.swipe(1150, 290, 1150, 590, duration=1000)
     if not top_confirmed:
-        raise RuntimeError('活动完成进度列表顶端未确认，未生成待推图名单')
+        raise CollectionUnconfirmed('活动完成进度列表顶端未确认，未生成待推图名单')
     progress = {}; conflicts = set(); pages = {}; previous = None; stationary = 0
     end_confirmed = False
     for page in range(limit):

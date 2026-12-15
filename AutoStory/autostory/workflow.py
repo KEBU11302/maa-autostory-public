@@ -8,7 +8,9 @@ LABELS = {'starting':'正在启动后台任务', 'refresh':'正在更新干员�
           'navigation':'正在进入关卡地图', 'scan':'正在识别普通与突袭进度',
           'planning':'正在匹配已有干员与作业', 'practice':'正在演习验证',
           'training':'正在补齐作业所需技能，缺料时按需合成',
-          'formal':'演习已通过，正在正式作战', 'verification':'正在核验结算与通关星级',
+          'formal':'演习已通过，正在正式作战', 'proxy':'正在使用游戏内代理指挥作战',
+          'auto_jobs':'正在执行自动作业',
+          'verification':'正在核验结算与通关星级',
           'finished':'本轮任务已完成', 'partial':'本轮部分完成，进度已保存',
           'budget_exhausted':'本轮预算已用完，进度已保存', 'stopped':'任务已停止，进度已保存', 'error':'任务已暂停'}
 

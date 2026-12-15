@@ -8,7 +8,7 @@ from autostory.attempts import AttemptHistory
 from autostory.common import write_json,read_json
 QUERY_SPECS=search.query_specs
 
-def doc(**extra):return {'stage_name':'internal_8','difficulty':3,'opers':[],'groups':[],**extra}
+def doc(**extra):return {'stage_name':'internal_8','difficulty':3,'minimum_required':'v4.0.0','opers':[],'groups':[],**extra}
 def row(ident,**extra):return {'id':ident,'content':json.dumps(doc(**extra)),'available':True}
 def page(rows=(),more=False):return {'data':list(rows),'has_next':more,'total':len(rows)}
 
@@ -85,7 +85,9 @@ class CompleteSearchTests(unittest.TestCase):
 
     def test_excluded_ids_do_not_stop_search(self):
         self.store.get.return_value=page([row(1),row(2),row(3)])
+        original=self.run_search()
         self.assertEqual([r['id'] for r in self.run_search(exclude_ids=[1,2])],[3]);self.assertTrue(self.coverage()['complete'])
+        self.assertEqual(read_json(self.store.cache/'R8-9-raid-search.json'),original)
 
     def test_explicit_limit_never_claims_complete(self):
         self.store.get.return_value=page([row(1),row(2)])

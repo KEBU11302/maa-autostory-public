@@ -179,7 +179,7 @@ class CoreHookTests(unittest.TestCase):
              patch('autostory.core.log'),patch('autostory.operator_details.read_json',return_value={}), \
              patch('autostory.navigation.Navigator.home') as home:
             core.refresh_box()
-        home.assert_called_once()
+        self.assertEqual(home.call_count,2)  # Before entering the list and after OperBox.
         self.assertEqual(core.run.call_args_list[0].args,('Custom',{'task_names':['OperBox-Entry']}))
 
     def test_full_refresh_explicitly_resets_filtered_list_before_operbox(self):

@@ -305,6 +305,13 @@ select option{background:var(--panel);color:var(--text)}
 .detail-blockers{max-height:168px;overflow:auto;display:flex;flex-direction:column;gap:5px;padding-left:9px;border-left:1px solid var(--rule)}
 .blocker-line{font-size:12px;line-height:1.6;color:var(--text-2);word-break:break-word}
 .blocker-line.none{color:var(--text-3)}
+.proxy-box{margin-top:12px;padding:10px;border:1px solid var(--rule);border-radius:var(--radius);background:#171b1f}
+.proxy-box strong{display:block;font-size:12px;line-height:1.4}
+.proxy-box p{margin:3px 0 9px;color:var(--text-3);font-size:11px;line-height:1.55}
+.proxy-controls{display:flex;align-items:end;gap:7px}
+.proxy-count{display:flex;flex-direction:column;gap:3px;color:var(--text-2);font-size:11px;flex:1 1 auto}
+.proxy-count input{width:100%;height:32px;padding:0 8px;border:1px solid var(--rule);border-radius:4px;background:var(--panel);color:var(--text);font-variant-numeric:tabular-nums}
+.proxy-controls .btn{flex:0 0 auto}
 .train-list{display:flex;flex-direction:column;gap:7px;margin-top:9px;max-height:260px;overflow:auto}
 .train-row{padding-left:9px;border-left:1px solid var(--rule);font-size:12px;line-height:1.55;min-width:0}
 .train-head{display:flex;justify-content:space-between;gap:8px;color:var(--text)}
@@ -509,6 +516,33 @@ body{background:var(--bg)}
 .stage-name,.empty-note{color:var(--text-2)}
 @media(min-width:821px){.chapter-field .field-hint{display:block}}
 
+/* One-click auto jobs */
+.auto-jobs-view{flex:1;min-height:0;overflow:auto;padding-top:14px}
+.auto-grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:22px;align-items:start}
+.auto-panel{background:var(--panel-2);border:1px solid rgba(231,234,230,.09);border-radius:3px;padding:16px}
+.auto-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding-bottom:12px;border-bottom:1px solid var(--rule-soft)}
+.auto-head h2{font-size:16px;margin:0;font-weight:600}.auto-head p{margin:4px 0 0;color:var(--text-3);font-size:12px}
+.auto-job-list{display:grid;gap:8px;margin-top:14px}
+.auto-job{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:11px;align-items:start;padding:12px;background:#101417;border:1px solid var(--rule-soft);border-radius:3px;cursor:pointer}
+.auto-job:hover{border-color:var(--rule);background:#151a1d}.auto-job.is-checked{border-color:rgba(213,221,135,.35);background:rgba(213,221,135,.035)}
+.auto-job input{margin:2px 0 0;accent-color:var(--accent);width:15px;height:15px}
+.auto-job strong{display:block;font-size:13px;color:var(--text)}.auto-job small{display:block;margin-top:3px;color:var(--text-3);font-size:11px;line-height:1.55}
+.auto-job .job-kind{font-size:10px;color:var(--text-3);letter-spacing:.08em}
+.auto-job-times{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-2);white-space:nowrap}
+.auto-job-times input{width:56px;height:28px;border:1px solid var(--rule);background:#0f1214;color:var(--text);padding:0 7px;border-radius:3px}
+.auto-push{display:grid;grid-template-columns:110px minmax(0,1fr);gap:10px;align-items:center;margin-top:14px;padding-top:14px;border-top:1px solid var(--rule-soft)}
+.auto-push select{width:100%;height:34px}.auto-actions{display:flex;align-items:center;gap:12px;margin-top:16px}.auto-actions .btn{min-width:190px}.auto-save-hint{font-size:11px;color:var(--text-3)}
+.auto-safety{margin:14px 0 0;padding:9px 11px;border-left:2px solid var(--warn);background:rgba(205,183,121,.045);color:var(--text-2);font-size:11px;line-height:1.65}
+.auto-side{display:grid;gap:14px}.auto-side .auto-panel{padding:14px}
+.auto-status-line{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text)}.auto-results{display:grid;gap:6px;margin-top:12px}
+.auto-result{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--rule-soft);font-size:12px;color:var(--text-2)}
+.auto-result:last-child{border-bottom:0}.auto-result-state{font-size:10px;padding:2px 6px;border:1px solid var(--rule);border-radius:3px;color:var(--text-3)}
+.auto-result-state.is-done{color:var(--ok);border-color:rgba(159,182,143,.35)}.auto-result-state.is-running{color:var(--accent);border-color:rgba(213,221,135,.35)}.auto-result-state.is-error{color:var(--danger);border-color:rgba(207,154,154,.38)}
+.auto-order{display:grid;gap:5px;margin:10px 0 0;padding:0;list-style:none;font-size:12px;color:var(--text-2)}.auto-order li{display:flex;gap:8px}.auto-order b{color:var(--text-3);font-size:10px;min-width:14px}
+.auto-note{margin:12px 0 0;color:var(--text-3);font-size:11px;line-height:1.7}
+@media(max-width:1100px){.auto-grid{grid-template-columns:1fr}.auto-side{grid-template-columns:1fr 1fr}}
+@media(max-width:700px){.auto-side{grid-template-columns:1fr}.auto-job{grid-template-columns:20px minmax(0,1fr)}.auto-job-times{grid-column:2}.auto-push{grid-template-columns:1fr}.auto-actions{align-items:flex-start;flex-direction:column}.auto-actions .btn{width:100%}}
+
 </style>
 </head>
 <body>
@@ -542,6 +576,9 @@ body{background:var(--bg)}
       <button type="button" class="nav-item is-active" id="navCatalog" aria-current="page" aria-label="关卡目录">
         <svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg><span>关卡目录</span>
       </button>
+      <button type="button" class="nav-item" id="navAutoJobs" aria-label="自动作业">
+        <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>自动作业</span>
+      </button>
       <button type="button" class="nav-item" id="navLogs" aria-label="运行记录">
         <svg class="icon" aria-hidden="true"><use href="#i-log"></use></svg><span>运行记录</span>
       </button>
@@ -574,7 +611,7 @@ body{background:var(--bg)}
             <p>运行中可随时点击左下角“停止任务”。关闭窗口后，任务仍在后台继续。</p>
           </div>
         </details>
-        
+
         <button type="button" class="btn btn-ghost drawer-toggle" id="taskDrawerBtn" aria-expanded="false" aria-controls="taskRail">
           <svg class="icon" aria-hidden="true"><use href="#i-panel"></use></svg><span>任务面板</span>
         </button>
@@ -606,6 +643,50 @@ body{background:var(--bg)}
       </div>
     </section>
 
+    <section class="view auto-jobs-view" id="autoJobsView" hidden>
+      <div class="auto-grid">
+        <section class="auto-panel" aria-label="自动作业设置">
+          <div class="auto-head">
+            <div><h2>一键自动作业</h2><p>按安全顺序调用 MAA 原生任务，任一项失败即停止。</p></div>
+            <span class="badge">原生任务</span>
+          </div>
+          <div class="auto-job-list" id="autoJobList">
+            <label class="auto-job is-checked" data-job="Award"><input type="checkbox" id="autoJobAward" checked><span><span class="job-kind">AWARD</span><strong>领取奖励</strong><small>领取日常/周常奖励、邮件和免费单抽；不改理智。</small></span><span></span></label>
+            <label class="auto-job is-checked" data-job="Infrast"><input type="checkbox" id="autoJobInfrast" checked><span><span class="job-kind">INFRAST</span><strong>基建换班</strong><small>按 MAA 当前基建方案换班，无人机用于贸易站；不改理智。</small></span><span></span></label>
+            <label class="auto-job is-checked" data-job="Mall"><input type="checkbox" id="autoJobMall" checked><span><span class="job-kind">MALL</span><strong>信用商店</strong><small>购买招聘许可，保留家具/碳/加急许可，并访问好友；不改理智。</small></span><span></span></label>
+            <label class="auto-job" data-job="Recruit"><input type="checkbox" id="autoJobRecruit"><span><span class="job-kind">RECRUIT</span><strong>自动公招</strong><small>按 3/4 星策略自动公招；会消耗招聘许可，默认关闭。</small></span><span class="auto-job-times">最多 <input id="autoRecruitTimes" type="number" min="1" max="99" value="4" inputmode="numeric"> 次</span></label>
+          </div>
+          <div class="auto-push">
+            <label class="field-label" for="autoPushMode">完成后</label>
+            <span class="select-wrap"><select id="autoPushMode" aria-label="自动作业后推图方式">
+              <option value="none">只做自动作业</option>
+              <option value="smart">智能推图（可续跑则续跑）</option>
+              <option value="resume">继续上轮全目录</option>
+              <option value="new">开始新一轮全目录推图</option>
+            </select></span>
+          </div>
+          <div class="auto-actions">
+            <button type="button" class="btn btn-primary" id="autoRunBtn"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>保存并开始自动作业</span></button>
+            <span class="auto-save-hint" id="autoSaveHint">设置会保存在本机 runtime/auto-jobs.json</span>
+          </div>
+          <p class="auto-safety">不会吃药、碎石或上传掉落；自动公招会消耗招聘许可。选择“新一轮全目录推图”会按 settings.json 的理智预算正式作战。</p>
+        </section>
+        <aside class="auto-side">
+          <section class="auto-panel" aria-label="自动作业执行状态">
+            <div class="section-label">执行状态</div>
+            <div class="auto-status-line"><span class="dot is-pending" id="autoStatusDot" aria-hidden="true"></span><span id="autoStatusText">尚未开始</span></div>
+            <div class="task-message" id="autoStatusMessage" style="margin-top:9px">勾选任务后开始；执行结果会逐项保留。</div>
+            <div class="auto-results" id="autoJobResults"></div>
+          </section>
+          <section class="auto-panel" aria-label="自动作业说明">
+            <div class="section-label">固定顺序</div>
+            <ol class="auto-order"><li><b>01</b><span>领取奖励</span></li><li><b>02</b><span>基建换班</span></li><li><b>03</b><span>信用商店</span></li><li><b>04</b><span>自动公招</span></li><li><b>05</b><span>可选：全目录推图</span></li></ol>
+            <p class="auto-note">任务顺序不跟随勾选顺序改变；失败后不会继续后续任务。推图沿用现有扫描、演习、正式作战和预算检查。</p>
+          </section>
+        </aside>
+      </div>
+    </section>
+
     <section class="view catalog-view" id="catalogView">
       <div class="chapter-bar">
         <div class="chapter-field">
@@ -623,6 +704,10 @@ body{background:var(--bg)}
           <details class="more-menu" id="moreMenu">
             <summary><span>辅助操作</span><svg class="icon chev" aria-hidden="true"><use href="#i-chev-down"></use></svg></summary>
             <div class="menu-panel">
+              <button type="button" data-action="run-backlog"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>旧关自动补打</span><small>跨章节复查已知缺星关卡，使用已有干员，不补理智</small></button>
+              <button type="button" data-action="run-pending"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>补打未通关</span><small>复查本章记录，先演习再正式，不升级干员</small></button>
+              <button type="button" data-action="run-event"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>限时活动连推</span><small>星星不愿入睡 · 普通 → EX → 突袭，理智不足保留断点</small></button>
+              <button type="button" data-action="run-current"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>从当前地图推图</span><small>选好对应章节，沿用已保存的干员记录，不升级干员</small></button>
 <button type="button" data-action="refresh"><svg class="icon" aria-hidden="true"><use href="#i-users"></use></svg><span>更新干员</span><small>从游戏重新识别干员与养成信息</small></button>
 <button type="button" data-action="plan"><svg class="icon" aria-hidden="true"><use href="#i-filter"></use></svg><span>筛选作业</span><small>匹配适合当前干员的自动战斗脚本</small></button>
               <button type="button" data-action="scan"><svg class="icon" aria-hidden="true"><use href="#i-scan"></use></svg><span>重新识别本章进度</span><small>刷新所选章节的关卡记录</small></button>
@@ -722,6 +807,16 @@ body{background:var(--bg)}
                 </dl>
                 <div class="detail-blockers-label">阻塞原因</div>
                 <div class="detail-blockers" id="detailBlockers"></div>
+                <div class="proxy-box">
+                  <strong>代理作战</strong>
+                  <p id="proxyHelp">仅对已通关普通关卡开放。调用 MAA“理智作战”，使用游戏内代理指挥；不吃药、不碎石。</p>
+                  <div class="proxy-controls">
+                    <label class="proxy-count" for="proxyTimes">作战次数
+                      <input id="proxyTimes" type="number" min="1" max="99" step="1" value="1" inputmode="numeric">
+                    </label>
+                    <button type="button" class="btn btn-primary" id="proxyFightBtn" disabled>开始代理</button>
+                  </div>
+                </div>
               </div>
             </section>
 
@@ -800,6 +895,7 @@ body{background:var(--bg)}
   const WORKFLOW_LABELS = {
     starting: '启动中', refresh: '更新干员', navigation: '导航中', scan: '扫描进度',
     planning: '筛选作业', training: '补技能与合成', practice: '演习中', formal: '正式作战', verify: '结果核验',
+    proxy: '代理作战', auto_jobs: '自动作业',
     verification: '结果核验', running: '后台运行中', idle: '等待开始',
     done: '本轮完成', interrupted: '已中断', finished: '本轮完成', partial: '部分完成', budget_exhausted: '本轮预算已用完',
     stopped: '已停止', error: '任务异常'
@@ -807,8 +903,9 @@ body{background:var(--bg)}
   const ACTION_LABELS = {
     refresh: '更新干员', scan: '识别本章进度', 'scan-current': '扫描当前地图',
     'scan-all': '仅扫描全目录', plan: '筛选作业', run: '开始本章推图',
+    'run-backlog': '旧关自动补打', 'run-event': '限时活动连推', 'run-pending': '补打未通关', 'run-current': '从当前地图推图',
     'run-all': '全目录推图', 'resume-all': '继续上轮全目录',
-    diagnose: '快速检测', stop: '停止任务'
+    fight: '代理作战', 'auto-jobs': '自动作业', diagnose: '快速检测', stop: '停止任务'
   };
   const CAMPAIGN_LABELS = {
     running: '运行中', done: '普通/突袭目标完成', finished: '本轮结束', stopped: '已停止', partial: '部分完成', budget_exhausted: '本轮预算已用完',
@@ -821,6 +918,7 @@ body{background:var(--bg)}
   const els = {
     app: $('app'),
     navCatalog: $('navCatalog'),
+    navAutoJobs: $('navAutoJobs'),
     navLogs: $('navLogs'),
     connDot: $('connDot'),
     connText: $('connText'),
@@ -841,6 +939,7 @@ body{background:var(--bg)}
     noticeClose: $('noticeClose'),
     noticeAction: $('noticeAction'),
     catalogView: $('catalogView'),
+    autoJobsView: $('autoJobsView'),
     logsView: $('logsView'),
     chapterSelect: $('chapterSelect'),
     runBtn: $('runBtn'),
@@ -880,13 +979,28 @@ body{background:var(--bg)}
     detailMode: $('detailMode'),
     detailState: $('detailState'),
     detailBlockers: $('detailBlockers'),
+    proxyFightBtn: $('proxyFightBtn'),
+    proxyTimes: $('proxyTimes'),
+    proxyHelp: $('proxyHelp'),
     copyDetails: $('copyDetails'),
     budgetSettings: $('budgetSettings'),
     budgetCampaign: $('budgetCampaign'),
     logStatus: $('logStatus'),
     followLogs: $('followLogs'),
     jumpLatest: $('jumpLatest'),
-    logOutput: $('logOutput')
+    logOutput: $('logOutput'),
+    autoRunBtn: $('autoRunBtn'),
+    autoPushMode: $('autoPushMode'),
+    autoRecruitTimes: $('autoRecruitTimes'),
+    autoSaveHint: $('autoSaveHint'),
+    autoStatusDot: $('autoStatusDot'),
+    autoStatusText: $('autoStatusText'),
+    autoStatusMessage: $('autoStatusMessage'),
+    autoJobResults: $('autoJobResults'),
+    autoJobs: {
+      Award: $('autoJobAward'), Infrast: $('autoJobInfrast'),
+      Mall: $('autoJobMall'), Recruit: $('autoJobRecruit')
+    }
   };
 
   let appState = null;
@@ -915,6 +1029,7 @@ body{background:var(--bg)}
   let noticeTimer = null;
   let noticeActionHandler = null;
   let currentView = 'catalog';
+  let autoConfigLoaded = false;
   let drawerOpen = false;
   let lastFocus = null;
   let logScrollGuard = false;
@@ -1257,7 +1372,9 @@ body{background:var(--bg)}
     if (!phase) {
       const actionPhase = {
         refresh: 'refresh', scan: 'scan', 'scan-current': 'scan', 'scan-all': 'scan',
-        plan: 'planning', run: 'running', 'run-all': 'running', 'resume-all': 'running', diagnose: 'verify'
+        plan: 'planning', run: 'running', 'run-all': 'running', 'resume-all': 'running',
+        'run-backlog': 'running', 'run-event': 'running', 'run-pending': 'running', 'run-current': 'running',
+        fight: 'proxy', 'auto-jobs': 'auto_jobs', diagnose: 'verify'
       }[str(status.action)];
       phase = actionPhase || '';
       if (!phase || str(status.state) !== 'running') {
@@ -1318,7 +1435,157 @@ body{background:var(--bg)}
     return lines;
   }
 
+
+  const AUTO_JOB_ORDER = ['Award', 'Infrast', 'Mall', 'Recruit'];
+  const AUTO_RESULT_LABELS = {
+    pending: '等待', running: '执行中', done: '完成', error: '失败', stopped: '已停止'
+  };
+
+  function syncAutoJobCards() {
+    AUTO_JOB_ORDER.forEach(function (job) {
+      const input = els.autoJobs[job];
+      if (!input) return;
+      const card = input.closest('.auto-job');
+      if (card) card.classList.toggle('is-checked', input.checked);
+    });
+    els.autoRecruitTimes.disabled = !els.autoJobs.Recruit.checked;
+  }
+
+  function applyAutoJobConfig(config) {
+    if (!isObj(config) || !Array.isArray(config.jobs)) return;
+    config.jobs.forEach(function (item) {
+      if (!isObj(item) || !els.autoJobs[item.type]) return;
+      els.autoJobs[item.type].checked = item.enabled === true;
+      if (item.type === 'Recruit' && Number.isInteger(Number(item.times))) {
+        els.autoRecruitTimes.value = String(clamp(Number(item.times), 1, 99));
+      }
+    });
+    const push = str(config.push || 'none');
+    if (Array.prototype.some.call(els.autoPushMode.options, function (option) { return option.value === push; })) {
+      els.autoPushMode.value = push;
+    }
+    syncAutoJobCards();
+  }
+
+  function collectAutoJobConfig() {
+    const times = Number(els.autoRecruitTimes.value);
+    return {
+      jobs: AUTO_JOB_ORDER.map(function (job) {
+        const item = { type: job, enabled: Boolean(els.autoJobs[job] && els.autoJobs[job].checked) };
+        if (job === 'Recruit') item.times = times;
+        return item;
+      }),
+      push: els.autoPushMode.value
+    };
+  }
+
+  function updateAutoJobsStatus() {
+    if (!els.autoStatusText) return;
+    const bundle = isObj(appState && appState.auto_jobs) ? appState.auto_jobs : {};
+    const result = isObj(bundle.result) ? bundle.result : {};
+    const status = isObj(appState && appState.status) ? appState.status : {};
+    const current = status.action === 'auto-jobs' && status.run_id && result.run_id === status.run_id;
+    const statusRunning = current && status.state === 'running';
+    const state = current ? str(result.state || 'running') : str(result.state);
+    const label = state ? (AUTO_RESULT_LABELS[state] || state) : '尚未开始';
+    els.autoStatusText.textContent = label;
+    els.autoStatusDot.className = 'dot ' + (state === 'done' ? 'is-ok' : state === 'error' ? 'is-err' : state === 'running' ? 'is-running' : state === 'stopped' ? 'is-warn' : 'is-pending');
+    if (bundle.error && !bundle.config) {
+      els.autoStatusMessage.textContent = '自动作业设置不可用：' + bundle.error;
+    } else if (statusRunning && isObj(appState.workflow)) {
+      els.autoStatusMessage.textContent = str(appState.workflow.message || '正在执行自动作业');
+    } else if (result.error) {
+      els.autoStatusMessage.textContent = str(result.error);
+    } else if (state === 'done') {
+      const count = Array.isArray(result.completed) ? result.completed.length : 0;
+      els.autoStatusMessage.textContent = '已完成 ' + formatInt(count) + ' 项原生任务' +
+        (result.push && result.push !== 'none' ? '；随后执行推图。' : '。');
+    } else if (result.started) {
+      els.autoStatusMessage.textContent = '上次运行：' + prettyTime(result.finished || result.updated || result.started);
+    } else {
+      els.autoStatusMessage.textContent = '勾选任务后开始；执行结果会逐项保留。';
+    }
+    clearNode(els.autoJobResults);
+    const jobs = Array.isArray(result.jobs) ? result.jobs : [];
+    jobs.forEach(function (job) {
+      const row = make('div', 'auto-result');
+      row.appendChild(make('span', '', str(job.label || job.type)));
+      const stateNode = make('span', 'auto-result-state', AUTO_RESULT_LABELS[str(job.state)] || str(job.state || '等待'));
+      const key = str(job.state);
+      if (key === 'done') stateNode.classList.add('is-done');
+      else if (key === 'running') stateNode.classList.add('is-running');
+      else if (key === 'error') stateNode.classList.add('is-error');
+      row.appendChild(stateNode);
+      els.autoJobResults.appendChild(row);
+    });
+    if (!jobs.length) els.autoJobResults.appendChild(make('div', 'empty-note', '还没有自动作业执行记录。'));
+  }
+
+  async function loadAutoJobsConfig() {
+    try {
+      const data = await requestJson('/api/auto-jobs', {}, REQUEST_TIMEOUT);
+      applyAutoJobConfig(data && data.config);
+      autoConfigLoaded = true;
+      els.autoSaveHint.textContent = '设置已从本机读取；开始时自动保存。';
+    } catch (error) {
+      if (!autoConfigLoaded) els.autoSaveHint.textContent = '读取设置失败：' + error.message;
+    }
+    updateAutoJobsStatus();
+    updateActionStates();
+  }
+
+  async function startAutoJobs() {
+    if (commandBusy || stopBusy || (appState && appState.running)) {
+      dispatchNotice('warn', '后台任务正在运行，请先停止或等待结束。', false);
+      return;
+    }
+    const config = collectAutoJobConfig();
+    if (!AUTO_JOB_ORDER.some(function (job) { return els.autoJobs[job].checked; }) && config.push === 'none') {
+      dispatchNotice('warn', '至少勾选一项自动作业，或选择作业后推图。', true);
+      return;
+    }
+    if (!Number.isInteger(config.jobs.find(function (job) { return job.type === 'Recruit'; }).times) ||
+        config.jobs.find(function (job) { return job.type === 'Recruit'; }).times < 1 ||
+        config.jobs.find(function (job) { return job.type === 'Recruit'; }).times > 99) {
+      dispatchNotice('warn', '自动公招次数必须是 1 到 99 的整数。', true);
+      els.autoRecruitTimes.focus();
+      return;
+    }
+    if (!beginCommand('自动作业')) return;
+    const requestEpoch = commandEpoch;
+    try {
+      await requestJson('/api/auto-jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-AutoStory-Token': API_TOKEN },
+        body: JSON.stringify(config)
+      }, REQUEST_TIMEOUT);
+      const data = await requestJson('/api/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-AutoStory-Token': API_TOKEN },
+        body: JSON.stringify({ action: 'auto-jobs', chapter: 'ALL' })
+      }, REQUEST_TIMEOUT);
+      commandBusy = false;
+      if (requestEpoch === commandEpoch) {
+        commandEpoch += 1;
+        startGuardUntil = Date.now() + 1600;
+        autoConfigLoaded = true;
+        els.autoSaveHint.textContent = '设置已保存，自动作业已提交。';
+        dispatchNotice('success', '自动作业：' + (str(data && data.message) || '后台任务已启动'), false);
+        updateActionStates();
+        refreshNow(false);
+      }
+    } catch (error) {
+      commandBusy = false;
+      if (requestEpoch === commandEpoch) {
+        commandEpoch += 1;
+        dispatchNotice('error', '自动作业启动失败：' + error.message, true);
+        updateActionStates();
+      }
+    }
+  }
+
   function updateTask() {
+    updateAutoJobsStatus();
     const scan = isObj(appState && appState.scan_report) ? appState.scan_report : {};
     const scanStats = isObj(scan.summary) ? scan.summary : null;
     $('scanSummary').textContent = scanStats
@@ -1373,6 +1640,32 @@ body{background:var(--bg)}
     els.workflowHeadline.textContent = summary.headline;
     els.workflowMessage.textContent = summary.message;
     const meta = [];
+    const eventRows = Array.isArray(appState.progress) ? appState.progress.filter(function (row) {
+      return isObj(row) && /^DS-(?:EX-|TR-)?[1-8]$/.test(row.code) && row.state === 'cleared';
+    }) : [];
+    if (status.action === 'run-backlog' && isObj(appState.backlog)) {
+      const b = appState.backlog;
+      if (b.current) meta.push({label:'当前目标', value:str(b.current).replace(':raid', ' 突袭').replace(':normal',' 普通')});
+      if (b.verified !== undefined) {
+        meta.push({label:'旧关补打', value:'满星 ' + b.verified + ' · 候选尝试 ' + b.practice_count + ' · 正式 ' + b.count});
+        meta.push({label:'本轮剩余预算', value:formatInt(b.sanity) + ' 理智'});
+        Object.entries(b.blocked || {}).forEach(function (entry) {
+          meta.push({label:entry[0].replace(':raid',' 突袭').replace(':normal',' 普通'), value:str(entry[1])});
+        });
+        const later = Object.keys(b.deferred || {});
+        if (later.length) meta.push({label:'额度不足待续',value:later.map(k => k.replace(':raid',' 突袭').replace(':normal',' 普通')).join('、')});
+      }
+    } else if (status.action === 'run-event' || eventRows.length) {
+      const count = function (re, mode, stars) {
+        return new Set(eventRows.filter(function (r) {
+          return re.test(r.code) && r.mode === mode && r.stars === stars;
+        }).map(function (r) { return r.code; })).size;
+      };
+      meta.push({ label: '星星不愿入睡', value: '普通 ' + count(/^DS-[1-8]$/, 'normal', 3) +
+        '/8 · EX ' + count(/^DS-EX-/, 'normal', 3) + '/8' });
+      meta.push({ label: '满星进度', value: '突袭 ' + count(/^DS-EX-/, 'raid', 4) +
+        '/8 · 教学 ' + count(/^DS-TR-1$/, 'normal', 3) + '/1' });
+    }
     if (campaignState) meta.push({ label: campaignPrefix + '状态', value: campaignLabel(campaignState) });
     if (campaign.active_group) meta.push({ label: currentCampaign ? '记录所在分区' : '上轮所在分区', value: str(campaign.active_group) });
     setMetaLines(els.taskMeta, meta);
@@ -1643,6 +1936,7 @@ body{background:var(--bg)}
       els.detailsEmpty.hidden = false;
       els.detailsContent.hidden = true;
       els.copyDetails.disabled = true;
+      els.proxyFightBtn.disabled = true;
       return;
     }
     els.detailsEmpty.hidden = true;
@@ -1666,6 +1960,12 @@ body{background:var(--bg)}
     } else {
       els.detailBlockers.appendChild(make('div', 'blocker-line none', '无'));
     }
+    const canProxy = row.state === 'cleared' && row.mode === 'normal';
+    els.proxyFightBtn.disabled = !canProxy || commandBusy || stopBusy || Boolean(appState && appState.running);
+    els.proxyTimes.disabled = !canProxy || commandBusy || stopBusy || Boolean(appState && appState.running);
+    els.proxyHelp.textContent = canProxy
+      ? '调用 MAA“理智作战”，使用游戏内代理指挥；不吃药、不碎石。'
+      : (row.mode !== 'normal' ? '当前版本只开放普通难度代理作战。' : '仅已确认通关的普通关卡可以代理作战。');
   }
 
   function resetFilters() {
@@ -1695,6 +1995,13 @@ body{background:var(--bg)}
     const resume = isObj(appState && appState.resume) ? appState.resume : null;
     const resumeBlocked = Boolean(resume) && resume.available === false;
     els.resumeBtn.disabled = busy || resumeBlocked;
+    const canProxy = Boolean(selectedRow && selectedRow.state === 'cleared' && selectedRow.mode === 'normal');
+    els.proxyFightBtn.disabled = busy || !canProxy;
+    els.proxyTimes.disabled = busy || !canProxy;
+    els.autoRunBtn.disabled = busy;
+    AUTO_JOB_ORDER.forEach(function (job) { if (els.autoJobs[job]) els.autoJobs[job].disabled = busy; });
+    els.autoPushMode.disabled = busy;
+    els.autoRecruitTimes.disabled = busy || !els.autoJobs.Recruit.checked;
     els.resumeBtn.title = resume ? str(resume.reason) : '';
     els.stopBtn.disabled = stopBusy;
     if (guard) {
@@ -1720,17 +2027,18 @@ body{background:var(--bg)}
     return true;
   }
 
-  function submitAction(action) {
+  function submitAction(action, extra) {
     if (action === 'stop') { submitStop(); return; }
     if (commandBusy || stopBusy) return;
     const label = actionLabel(action);
     if (!beginCommand(label)) return;
-    const chapter = action === 'run-all' || action === 'resume-all' || action === 'scan-all' ? 'ALL' : currentChapter();
+    const chapter = action === 'run-event' ? 'DS' : ['run-backlog','run-all','resume-all','scan-all'].includes(action) ? 'ALL' : currentChapter();
+    const payload = Object.assign({ action: action, chapter: chapter }, isObj(extra) ? extra : {});
     const requestEpoch = commandEpoch;
     requestJson('/api/action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-AutoStory-Token': API_TOKEN },
-      body: JSON.stringify({ action: action, chapter: chapter })
+      body: JSON.stringify(payload)
     }, REQUEST_TIMEOUT).then(function (data) {
       commandBusy = false;
       if (requestEpoch === commandEpoch) {
@@ -1754,6 +2062,21 @@ body{background:var(--bg)}
         updateActionStates();
       }
     });
+  }
+
+  function submitProxyFight() {
+    const row = selectedRow;
+    if (!row || row.state !== 'cleared' || row.mode !== 'normal') {
+      dispatchNotice('warn', '只对已通关的普通关卡开放代理作战。', false);
+      return;
+    }
+    const times = Number(els.proxyTimes.value);
+    if (!Number.isInteger(times) || times < 1 || times > 99) {
+      dispatchNotice('warn', '代理作战次数必须是 1 到 99 的整数。', true);
+      els.proxyTimes.focus();
+      return;
+    }
+    submitAction('fight', { chapter: row.code, mode: 'normal', times: times });
   }
 
   function submitStop() {
@@ -1911,19 +2234,28 @@ body{background:var(--bg)}
   }
 
   function setView(view, initial) {
-    currentView = view;
-    const logs = view === 'logs';
+    const allowed = ['catalog', 'auto-jobs', 'logs'];
+    currentView = allowed.includes(view) ? view : 'catalog';
+    const logs = currentView === 'logs';
+    const auto = currentView === 'auto-jobs';
     els.app.classList.toggle('is-logs', logs);
-    els.catalogView.hidden = logs;
+    els.catalogView.hidden = logs || auto;
+    els.autoJobsView.hidden = !auto;
     els.logsView.hidden = !logs;
-    els.navCatalog.classList.toggle('is-active', !logs);
+    els.summary.hidden = auto;
+    els.navCatalog.classList.toggle('is-active', !logs && !auto);
+    els.navAutoJobs.classList.toggle('is-active', auto);
     els.navLogs.classList.toggle('is-active', logs);
-    if (logs) els.navLogs.setAttribute('aria-current', 'page');
-    else els.navCatalog.setAttribute('aria-current', 'page');
-    if (logs) els.navCatalog.removeAttribute('aria-current');
-    else els.navLogs.removeAttribute('aria-current');
-    els.pageTitle.textContent = logs ? '运行记录' : '关卡目录';
-    els.pageSubtitle.textContent = logs ? '后台输出的只读记录，关闭窗口不会停止任务' : '选择章节，自动匹配作业，先演习再正式作战';
+    [els.navCatalog, els.navAutoJobs, els.navLogs].forEach(function (item) { item.removeAttribute('aria-current'); });
+    (logs ? els.navLogs : auto ? els.navAutoJobs : els.navCatalog).setAttribute('aria-current', 'page');
+    els.pageTitle.textContent = logs ? '运行记录' : auto ? '自动作业' : '关卡目录';
+    els.pageSubtitle.textContent = logs ? '后台输出的只读记录，关闭窗口不会停止任务' :
+      auto ? '日常任务按固定安全顺序执行，可选完成后继续推图' : '选择章节，自动匹配作业，先演习再正式作战';
+    if (auto) {
+      setDrawer(false);
+      updateAutoJobsStatus();
+      if (!autoConfigLoaded) loadAutoJobsConfig();
+    }
     if (logs) {
       setDrawer(false);
       updateTask();
@@ -1968,7 +2300,13 @@ body{background:var(--bg)}
 
   // interaction wiring
   els.navCatalog.addEventListener('click', function () { setView('catalog'); });
+  els.navAutoJobs.addEventListener('click', function () { setView('auto-jobs'); });
   els.navLogs.addEventListener('click', function () { setView('logs'); });
+  els.autoRunBtn.addEventListener('click', startAutoJobs);
+  AUTO_JOB_ORDER.forEach(function (job) { els.autoJobs[job].addEventListener('change', syncAutoJobCards); });
+  els.autoRecruitTimes.addEventListener('input', function () {
+    if (els.autoRecruitTimes.value !== '') syncAutoJobCards();
+  });
   els.refreshBtn.addEventListener('click', function () { refreshNow(true); });
   els.taskDrawerBtn.addEventListener('click', function () { setDrawer(!drawerOpen); });
   els.railClose.addEventListener('click', function () { setDrawer(false); });
@@ -1978,6 +2316,7 @@ body{background:var(--bg)}
   els.runBtn.addEventListener('click', function () { submitAction('run'); });
   els.runAllBtn.addEventListener('click', function () { submitAction('run-all'); });
   els.resumeBtn.addEventListener('click', function () { submitAction('resume-all'); });
+  els.proxyFightBtn.addEventListener('click', submitProxyFight);
   els.stopBtn.addEventListener('click', submitStop);
   els.copyDetails.addEventListener('click', function () {
     if (!selectedRow) return;
@@ -2100,6 +2439,8 @@ body{background:var(--bg)}
     goPage: goPage,
     selectRow: function (key) { selectByKey(key, false); },
     submitAction: submitAction,
+    startAutoJobs: startAutoJobs,
+    getAutoJobsConfig: collectAutoJobConfig,
     submitStop: submitStop,
     setView: setView
   };
@@ -2111,6 +2452,7 @@ body{background:var(--bg)}
     updateTask();
     updateBudget();
     loadHealth();
+    loadAutoJobsConfig();
     refreshNow(false);
   }
 

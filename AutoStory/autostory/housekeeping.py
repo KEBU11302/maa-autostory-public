@@ -32,7 +32,10 @@ RECENT_SECONDS = 6 * 3600
 # Replay fixtures read by the regression suite and the package self-check.
 FIXTURES = ('CW-complete-84.png', 'DV-1-detail.png', 'inspect-0-5.png', '0-5-detail.png',
             '17-11-detail.png', 'scan-start092', 'state-timeouts',
-            'operator-details/1793377917275644400-char_2025_shu')
+            'operator-details/1793377917275644400-char_2025_shu',
+            'observation/1795057365446238100.json','TL-map-1.png','TL-map-2.png','TL-map-3.png',
+            'observation/1793692975325900100.png','observation/1793692979822698600.png',
+            'observation/1793692984251959300.png','observation/1793692984251959300.json')
 
 
 def rotate(path, limit=CORE_EVENTS_LIMIT, keep=CORE_EVENTS_KEEP):

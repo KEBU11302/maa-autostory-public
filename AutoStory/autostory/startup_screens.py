@@ -25,7 +25,7 @@ GAME_PACKAGE = "com.hypergryph.arknights"
 INSTALLER_PACKAGES = frozenset(
     {"com.android.packageinstaller", "com.google.android.packageinstaller"}
 )
-VERIFIED_PAGES = frozenset({"home", "terminal", "stories", "map", "operator", "is_overview", "dv_special", "cw_morse", "sn_map"})
+VERIFIED_PAGES = frozenset({"home", "terminal", "stories", "map", "operator", "is_overview", "dv_special", "cw_morse", "sn_map", "story_overview", "story_only"})
 
 # The OCR pipeline is fixed at 1280x720.  Coordinates outside that surface are
 # treated as corrupt evidence, never as clickable targets.
@@ -45,6 +45,8 @@ _PAGE_LABELS = {
     "dv_special": "绿野幻梦特殊关卡详情",
     "cw_morse": "孤星摩斯码地图",
     "sn_map": "愚人号地图单节点与战斗图标",
+    "story_overview": "活动分区选择页",
+    "story_only": "暂仅开放剧情的活动页",
 }
 
 # Punctuation and whitespace are discarded before exact label/phrase matching.

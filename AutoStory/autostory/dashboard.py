@@ -63,6 +63,31 @@ def training_info():
     except Exception as error:
         return {'state':'error','error':str(error) or type(error).__name__}
 
+def auto_jobs_info():
+    """One-click task configuration and bounded per-job result for the UI."""
+    try:
+        from .auto_jobs import RESULT_NAME,load_config,public_config
+        config=public_config(load_config())
+        result=read_json(DATA/RESULT_NAME,{})
+        return {'config':config,'result':result}
+    except Exception as error:
+        return {'config':None,'result':{},'error':str(error) or type(error).__name__}
+
+
+def backlog_info(status):
+    if status.get('action')!='run-backlog' or not status.get('run_id'):
+        return {}
+    record=read_json(DATA/'backlog.json',{})
+    if record.get('run_id')!=status['run_id']:
+        return {}
+    ledger=record.get('budget',{})
+    return dict(current=record.get('current'), count=ledger.get('count',0),
+                practice_count=ledger.get('practice_count',0), sanity=ledger.get('sanity'),
+                verified=sum(r.get('status') in ('cleared','already_cleared')
+                             for r in record.get('results',{}).values()),
+                blocked=record.get('blocked',{}), deferred=record.get('deferred',{}))
+
+
 def state(chapters,compact=False):
     box=read_json(MAA/'data/OperBoxData.json',{})
     raw=read_json(DATA/'status.json',{'state':'idle'})
@@ -88,11 +113,12 @@ def state(chapters,compact=False):
     if compact:
         progress=[{k:row[k] for k in ('code','mode','state','stars','at','cost') if k in row} for row in progress]
     return {'status':status,'running':running,'workflow':workflow,
+            'backlog':backlog_info(status),
             'scan_report':{k:v for k,v in read_json(DATA/'scan-report.json',{}).items() if k in ('schema','at','state','active_group','reused_groups','summary')},
             'diagnostics':read_json(DATA/'diagnostics.json',{}),
             'campaign':{k:campaign.get(k) for k in ('active_group','state','budget','completion')},
             'resume':resume_info(campaign,running),
-            'training':training_info(),
+            'training':training_info(),'auto_jobs':auto_jobs_info(),
             'operators':{'count':len(box.get('own_opers',[])),'time':box.get('syncTime'),
                          'source':box.get('source'),'missing':read_json(DATA/'box-diff.json',{}).get('not_seen',[])},
             'chapters':chapters,'profiles':catalogue()['profiles'],

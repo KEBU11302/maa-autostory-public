@@ -23,6 +23,14 @@ def labels():
 
 
 class FormationProofTests(unittest.TestCase):
+    def test_missing_form_with_timing_event_proves_only_a_prestart_rejection(self):
+        rows=events()
+        rows[2]['details']['opers']={'阿米娅':[dict(name='阿米娅',reason='Missing')]}
+        rows.insert(1,dict(msg=2,what='EmulatorFPS',details={'fps':60}))
+        self.assertIsNotNone(formation_rejection(CoreTaskError('Copilot',34,rows)))
+        rows[1]['what']='Disconnected'
+        self.assertIsNone(formation_rejection(CoreTaskError('Copilot',34,rows)))
+
     def test_only_exact_same_task_prebattle_missing_operator_proof_accepted(self):
         self.assertIsNotNone(formation_rejection(CoreTaskError('Copilot',34,events())))
         for kind in ('exercise','paid','id','chain','incomplete','generic','order','disconnect','completed'):
@@ -51,12 +59,33 @@ class FormationProofTests(unittest.TestCase):
 
     def test_exact_selection_returns_to_target_and_only_rejects_candidate(self):
         with tempfile.TemporaryDirectory() as tmp,patch('autostory.formation_recovery.DATA',Path(tmp)),patch('autostory.formation_recovery.check_stop'):
-            nav=Mock();nav.observe.return_value=(None,labels());nav.find.return_value={'code':'R8-9','mode':'raid','state':'uncleared'}
+            nav=Mock();nav.observe.return_value=(None,labels());nav.detail.return_value={'code':'R8-9','mode':'raid','state':'uncleared'}
+            squad=[dict(text=label,score=.99,x=left+30,y=top+15,box=[left,top,left+60,top+30])
+                   for label,left,top in [('快捷编队',963,25),('开始',1075,465),('行动',1075,518)]]
+            frames=iter((squad,[{'text':'开始突袭'},{'text':'普通难度'}]))
+            def verify(predicate,label):
+                texts=next(frames)
+                self.assertTrue(predicate(None,texts))
+            nav.await_state.side_effect=verify
             with self.assertRaises(PracticeFailure) as caught:reject_formation(nav,'8','R8-9','raid',CoreTaskError('Copilot',34,events()))
             self.assertTrue(caught.exception.recovered);self.assertEqual(caught.exception.game_result,'not_started')
             proof=json.loads((Path(caught.exception.evidence)/'result.json').read_text('utf-8'))
             self.assertFalse(proof['may_start_formal'])
-            nav.home.assert_called_once();nav.enter.assert_called_once_with('8');nav.find.assert_called_once_with('R8-9',mode='raid')
+            nav.home.assert_not_called();nav.enter.assert_not_called();nav.detail.assert_called_once_with('R8-9','raid')
+            self.assertEqual(nav.d.back.call_count,2)
+            nav.d.tap.assert_not_called()
+
+    def test_unconfirmed_squad_never_sends_second_back(self):
+        with tempfile.TemporaryDirectory() as tmp,patch('autostory.formation_recovery.DATA',Path(tmp)),patch('autostory.formation_recovery.check_stop'):
+            nav=Mock();nav.observe.return_value=(None,labels())
+            def verify(predicate,label):
+                self.assertFalse(predicate(None,[{'text':'放弃行动 继续行动'}]))
+                raise RuntimeError('unknown panel')
+            nav.await_state.side_effect=verify
+            with self.assertRaisesRegex(RuntimeError,'unknown panel'):
+                reject_formation(nav,'8','R8-9','raid',CoreTaskError('Copilot',34,events()))
+            nav.d.back.assert_called_once()
+            nav.detail.assert_not_called()
 
     def test_unknown_or_paused_frame_never_backs_or_navigates(self):
         with tempfile.TemporaryDirectory() as tmp,patch('autostory.formation_recovery.DATA',Path(tmp)):
@@ -67,7 +96,7 @@ class FormationProofTests(unittest.TestCase):
 
     def test_wrong_target_or_mode_does_not_confirm_recovery(self):
         with tempfile.TemporaryDirectory() as tmp,patch('autostory.formation_recovery.DATA',Path(tmp)),patch('autostory.formation_recovery.check_stop'):
-            nav=Mock();nav.observe.return_value=(None,labels());nav.find.return_value={'code':'R8-9','mode':'normal','state':'cleared'}
+            nav=Mock();nav.observe.return_value=(None,labels());nav.detail.return_value={'code':'R8-9','mode':'normal','state':'cleared'}
             with self.assertRaises(RecoveryFailure):reject_formation(nav,'8','R8-9','raid',CoreTaskError('Copilot',34,events()))
 
     def test_formal_error_never_enters_exercise_formation_recovery(self):

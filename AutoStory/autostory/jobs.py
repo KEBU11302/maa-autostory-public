@@ -15,30 +15,147 @@ from .campaign import catalogue
 
 def supports_mode(doc,mode):
     difficulty=doc.get('difficulty',0)
+    if type(difficulty) is bool:return False
+    if type(difficulty) is not int:return False
     if difficulty in (1,2,3):return bool(difficulty & (2 if mode=='raid' else 1))
+    if difficulty!=0:return False
     declared=' '.join(str(doc.get('doc',{}).get(k,'')) for k in ('title','details'))
     raid='#f#' in str(doc.get('stage_name','')) or bool(re.search(r'突袭|磨难|险地',declared))
     return raid if mode=='raid' else (not raid or '普通' in declared)
 
+# MAA's copilot schema requires these fields. The live Runner always injects the
+# actual runtime version; direct constructions keep a testable default.
+DEFAULT_RUNTIME_VERSION='6.20.1'
+_VERSION_SPEC=re.compile(r'^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$')
+_VERSION_REQUIRED_SPEC=re.compile(r'^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$')
+_ALLOWED_ACTIONS={'Deploy','Skill','Retreat','SpeedUp','BulletTime','SkillUsage','Output','SkillDaemon','MoveCamera','ResetStopwatch','SetUnitLocation',
+                  '部署','技能','撤退','二倍速','子弹时间','技能用法','打印','摆完挂机','移动镜头','重置全局计时器','设置单位坐标'}
+_TARGET_ACTIONS={'Deploy','Skill','Retreat','SkillUsage','BulletTime','部署','技能','撤退','技能用法','子弹时间'}
+_CAMERA_ACTIONS={'MoveCamera','移动镜头'}
+_LOCATION_ACTIONS={'SetUnitLocation','设置单位坐标'}
+
+def _parse_version(value,label,require_v=False):
+    if not isinstance(value,str) or not value.strip():raise ValueError(f'{label} 必须是非空版本字符串')
+    text=value.strip();match=(_VERSION_REQUIRED_SPEC if require_v else _VERSION_SPEC).fullmatch(text)
+    if not match:raise ValueError(f'{label} 格式无效，应为 vX.Y.Z 或 vX.Y.Z-prerelease：{value!r}')
+    prerelease=match.group(4)
+    if prerelease and any(not part for part in prerelease.split('.')):
+        raise ValueError(f'{label} 格式无效，应为 vX.Y.Z 或 vX.Y.Z-prerelease：{value!r}')
+    return tuple(int(part) for part in match.group(1,2,3)),(tuple(prerelease.split('.')) if prerelease else ())
+
+def _compare_versions(left,right):
+    """SemVer ordering: a release outranks its prereleases; numeric ids compare numerically."""
+    if left[0]!=right[0]:return -1 if left[0]<right[0] else 1
+    a,b=left[1],right[1]
+    if not a or not b:return (not a)-(not b)
+    for x,y in zip(a,b):
+        if x==y:continue
+        xn,yn=x.isdigit(),y.isdigit()
+        if xn and yn:return -1 if int(x)<int(y) else 1
+        if xn!=yn:return -1 if xn else 1
+        return -1 if x<y else 1
+    return (len(a)>len(b))-(len(a)<len(b))
+
+def _finite_number(value):return type(value) in (int,float) and math.isfinite(value)
+
+def _valid_location(value):
+    return isinstance(value,(list,tuple)) and len(value)==2 and all(type(v) is int and v>=0 for v in value)
+
+def _validate_oper(oper,label):
+    if not isinstance(oper,dict):raise ValueError(label+' 必须是对象')
+    name=oper.get('name')
+    if not isinstance(name,str) or not name.strip():raise ValueError(label+' 缺少非空 name')
+    if 'skill' in oper and (type(oper['skill']) is not int or not 0<=oper['skill']<=3):
+        raise ValueError(f'{label}（{name}）的 skill 必须是 0..3 的整数')
+
+def _validate_action(action,index):
+    if not isinstance(action,dict):raise ValueError(f'作业第 {index} 个动作必须是对象')
+    kind=action.get('type','Deploy')
+    if not isinstance(kind,str) or kind not in _ALLOWED_ACTIONS:
+        raise ValueError(f'作业第 {index} 个动作类型不受支持：{kind!r}（不支持 Click/Swipe）')
+    name=action.get('name');has_name=isinstance(name,str) and bool(name.strip())
+    location=action.get('location');has_location=_valid_location(location)
+    if kind in _TARGET_ACTIONS:
+        # One of name/location is enough, but a present field must never be bad.
+        if not has_name and not has_location:raise ValueError(f'作业第 {index} 个动作 {kind} 需要非空 name 或合法 location')
+        if 'name' in action and not has_name:raise ValueError(f'作业第 {index} 个动作 {kind} 的 name 必须是非空字符串')
+        if 'location' in action and not has_location:raise ValueError(f'作业第 {index} 个动作 {kind} 的 location 必须是恰好两个非负整数 [x, y]')
+    elif kind in _CAMERA_ACTIONS:
+        distance=action.get('distance')
+        if not (isinstance(distance,(list,tuple)) and len(distance)==2 and all(_finite_number(v) for v in distance)):
+            raise ValueError(f'作业第 {index} 个动作 {kind} 的 distance 必须是恰好两个有限数字 [dx, dy]')
+    elif kind in _LOCATION_ACTIONS:
+        if not has_name:raise ValueError(f'作业第 {index} 个动作 {kind} 的 name 必须是非空字符串')
+        if not has_location:raise ValueError(f'作业第 {index} 个动作 {kind} 的 location 必须是恰好两个非负整数 [x, y]')
+
+def validate_document(doc,code,catalog):
+    """Reject malformed copilot documents before they are written or dispatched."""
+    if not isinstance(doc,dict):raise ValueError('作业文档必须是对象')
+    stage=doc.get('stage_name')
+    if not isinstance(stage,str) or not stage.strip():raise ValueError('作业缺少有效的 stage_name')
+    if catalog.code(stage)!=code:raise ValueError(f'作业关卡 {stage!r} 与目标关卡 {code} 不一致')
+    difficulty=doc.get('difficulty',0)
+    if type(difficulty) is not int or not 0<=difficulty<=3:
+        raise ValueError('作业 difficulty 必须是 0..3 的整数（true/false 非法）')
+    opers=doc.get('opers',[])
+    if not isinstance(opers,list):raise ValueError('作业 opers 必须是数组')
+    for index,oper in enumerate(opers,1):_validate_oper(oper,f'作业 opers 第 {index} 项')
+    groups=doc.get('groups',[])
+    if not isinstance(groups,list):raise ValueError('作业 groups 必须是数组')
+    names=set()
+    for index,group in enumerate(groups,1):
+        if not isinstance(group,dict):raise ValueError(f'作业 groups 第 {index} 项必须是对象')
+        gname=group.get('name')
+        if not isinstance(gname,str) or not gname.strip():raise ValueError(f'作业 groups 第 {index} 项缺少非空 name')
+        if gname in names:raise ValueError(f'作业 groups 组名重复：{gname}')
+        names.add(gname)
+        members=group.get('opers')
+        if not isinstance(members,list) or not members:raise ValueError(f'作业 groups 组 {gname} 的 opers 必须是非空数组')
+        for sub,oper in enumerate(members,1):_validate_oper(oper,f'作业 groups 组 {gname} 第 {sub} 项')
+    actions=doc.get('actions')
+    if not isinstance(actions,list) or not actions:raise ValueError('作业 actions 必须是非空数组')
+    for index,action in enumerate(actions,1):_validate_action(action,index)
+    return doc
+
 class Catalog:
     def __init__(self):
         self.maps=list(read_json(MAA/'resource/Arknights-Tile-Pos/overview.json').values())
+        # Display IDs are reused, e.g. DS-1 in act1dp and act56side.
+        # Bind every active-event lookup to its actual resource, never the
+        # first map which happens to carry that display ID.
+        active={s['code']:s['stage_id'] for s in catalogue()['stages'].values()
+                if s.get('active_only') and s.get('mode')=='normal'}
+        self.maps=[m for m in self.maps if m['code'] not in active
+                   or m.get('stageId','').split('#')[0]==active[m['code']]]
+        self.installed_codes={m['code'] for m in self.maps}
         self.alias={}
         for m in self.maps:
             for k in ('stageId','levelId','code','name'):
                 self.alias.setdefault(m.get(k,''),[]).append(m)
+        # A catalogue alias cannot supply tile geometry absent from this core.
+        for stage in catalogue()['stages'].values():
+            if stage.get('mode')!='normal' or stage.get('code') not in self.installed_codes:continue
+            m={'code':stage.get('code',''),'stageId':stage.get('stage_id',''),
+               'levelId':stage.get('level_id',''),'name':stage.get('name','')}
+            for k in ('stageId','levelId','code','name'):
+                if m[k]:self.alias.setdefault(m[k],[]).append(m)
         self.costs={s['code']:s['apCost'] for s in read_json(MAA/'resource/stages.json') if not s['stageId'].endswith('#f#')}
         for s in catalogue()['stages'].values():
-            if s['mode']=='normal' and s.get('cost') is not None:self.costs.setdefault(s['code'],s['cost'])
+            if s['mode']=='normal' and s.get('cost') is not None:
+                if s.get('active_only'):self.costs[s['code']]=s['cost']
+                else:self.costs.setdefault(s['code'],s['cost'])
 
     def code(self,name):
-        matches=self.alias.get(str(name),[]) or self.alias.get(str(name).removesuffix('_perm'),[])
+        text=str(name)
+        if text in self.installed_codes:return text
+        matches=self.alias.get(text,[]) or self.alias.get(text.removesuffix('_perm'),[])
         codes={m['code'] for m in matches}
         return next(iter(codes)) if len(codes)==1 else None
 
     def stages(self,prefix):
         known=catalogue()['profiles'].get(prefix,{}).get('codes')
-        codes={s for s in known if self.code(s)==s} if known else {m['code'] for m in self.maps if re.fullmatch(re.escape(prefix)+r'-\d+',m['code'])}
+        if known:return [code for code in known if code in self.installed_codes]
+        codes={m['code'] for m in self.maps if re.fullmatch(re.escape(prefix)+r'-\d+',m['code'])}
         return sorted(codes,key=lambda s:[int(x) if x.isdigit() else x for x in re.split(r'(\d+)',s)])
 
 _SEARCH_CACHE_TTL=15*60
@@ -89,8 +206,9 @@ def _search_has_next(page):
     return bool(value)
 
 class JobStore:
-    def __init__(self):
+    def __init__(self,runtime_version=None):
         self.catalog=Catalog();self.cache=DATA/'jobs';self.cache.mkdir(exist_ok=True)
+        self.runtime_version=runtime_version or DEFAULT_RUNTIME_VERSION
         self.last_search=None
 
     def get(self,path,params=None):
@@ -141,6 +259,36 @@ class JobStore:
         from .job_search import complete_search
         return complete_search(self,code,limit,mode,accept,force,exclude_ids)
 
+    def pending_candidates(self,code,mode,accept):
+        """Use local previews as hints. Full documents still go through download()."""
+        from .job_sources import additional_jobs
+        code=_search_segment(code,'作业代码')
+        if mode not in ('normal','raid'):raise ValueError('作业难度无效')
+        try:rows=read_json(self.cache/f'{code}-{mode}-search.json',[])
+        except (ValueError,OSError):rows=[]
+        imports,reports=additional_jobs(self.cache,code=code,catalog=self.catalog,imports_only=True)
+        # A removed or edited local file must not be resurrected from the
+        # previous search. Remote previews still participate in normal ranking.
+        cached=[row for row in rows if isinstance(row,dict) and row.get('source')!='本地导入'] if isinstance(rows,list) else []
+        usable=[];seen=set()
+        for row in imports+cached:
+            check_stop()
+            if not isinstance(row,dict) or not row.get('available',True):continue
+            ident=row.get('id');doc=row.get('preview')
+            if not ((type(ident) is int and ident>0) or
+                    (isinstance(ident,str) and re.fullmatch(r'ext-[0-9a-f]{64}',ident))):continue
+            if ident in seen or not isinstance(doc,dict) or not isinstance(doc.get('doc',{}),dict):continue
+            if type(row.get('like',0)) is not int:continue
+            try:
+                if self.catalog.code(doc.get('stage_name'))!=code or not supports_mode(doc,mode) or not accept(doc):
+                    continue
+            except (ValueError,KeyError,TypeError,AttributeError,IndexError):continue
+            usable.append(row);seen.add(ident)
+        if not usable:return self.search(code,mode=mode,accept=accept)
+        self.last_search={'code':code,'mode':mode,'pages':0,'stop_reason':'local_previews',
+                          'exhausted':False,'complete':False,'eligible':len(usable),'sources':reports}
+        return usable
+
     def download(self,item,code,mode='normal'):
         ident=item['id']
         if isinstance(ident,str) and ident.startswith('ext-'):
@@ -152,16 +300,18 @@ class JobStore:
                 raise JobServiceUnavailable('作业详情服务响应缺少 content 文本，已停止并保留检查点')
             doc=json.loads(detail['content'])
         if not isinstance(doc,dict):raise ValueError('作业文档必须是对象')
-        if self.catalog.code(doc.get('stage_name'))!=code:raise ValueError('作业关卡不一致')
-        if not supports_mode(doc,mode):raise ValueError('完整作业没有声明支持目标难度')
-        if not isinstance(doc.get('actions'),list) or not doc['actions']:raise ValueError('缺少可执行动作')
-        if any(not isinstance(action,dict) for action in doc['actions']):raise ValueError('作业动作条目必须是对象')
-        if not isinstance(doc.get('minimum_required','0.0.0'),str):raise ValueError('作业版本要求格式错误')
-        version=tuple(int(x) for x in re.findall(r'\d+',doc.get('minimum_required','0.0.0'))[:3])
-        if version>(6,20,1):raise ValueError('作业要求更新的 MAA 版本')
-        allowed={'Deploy','Skill','Retreat','SpeedUp','BulletTime','SkillUsage','Output','SkillDaemon','MoveCamera','ResetStopwatch','SetUnitLocation',
-                 '部署','技能','撤退','二倍速','子弹时间','技能用法','打印','摆完挂机','移动镜头','重置全局计时器','设置单位坐标'}
-        if any(not isinstance(a.get('type','Deploy'),str) or a.get('type','Deploy') not in allowed for a in doc['actions']):raise ValueError('此作业包含首版未支持的自由点击动作')
+        validate_document(doc,code,self.catalog)
+        stage=catalogue()['stages'].get(code+':'+mode,{})
+        if stage.get('active_only'):
+            actual=stage['stage_id'].split('#')[0]
+            if doc['stage_name'] not in (actual,actual+'#f#',stage['level_id']):
+                raise ValueError('活动作业未明确指向本期关卡的地图编号')
+        if not supports_mode(doc,mode):raise ValueError(f'完整作业没有声明支持目标难度 {mode}')
+        runtime_text=getattr(self,'runtime_version',None) or DEFAULT_RUNTIME_VERSION
+        runtime=_parse_version(runtime_text,'当前 MAA 运行版本')
+        required=_parse_version(doc.get('minimum_required'),'作业 minimum_required',require_v=True)
+        if _compare_versions(runtime,required)<0:
+            raise ValueError(f'作业要求 MAA {doc["minimum_required"]}，当前运行版本 {runtime_text} 过低')
         raw_doc=doc
         doc=copy.deepcopy(doc)
         if doc['actions'][-1].get('type') not in ('SkillDaemon','摆完挂机'):
@@ -215,15 +365,25 @@ def match_job(doc,box,allow_support=False,chars=None):
     own=[o for o in box.get('own_opers',[]) if o.get('own')]
     names={}
     for o in own:names.setdefault(o['name'],[]).append(o)
+    # Only break ties within the author's allowed group. OperBox order is
+    # not a skill rating. Keep the author's order for equally trained units.
+    strength={o['id']:(o.get('elite',0),o.get('level',0)) for o in own}
     if chars is None:chars=read_json(MAA/'resource/battle_data.json')['chars']
     roles={'guard':'WARRIOR','vanguard':'PIONEER','defender':'TANK','supporter':'SUPPORT','specialist':'SPECIAL'}
     slots=[{'name':f'指定:{i}:{o["name"]}','opers':[o]} for i,o in enumerate(doc.get('opers',[]))]+doc.get('groups',[])
-    adjacency=[];reasons=[];empty=[]
+    adjacency=[];reasons=[];empty=[];form_mismatch=set()
     for group in slots:
         options=[];bad=[]
         for op in group.get('opers',[]):
             for actual in names.get(op.get('name'),[]):
                 hard=[];unknown=[];req=op.get('requirements',{});skill=op.get('skill',0)
+                # OperBox identifies the equipped Amiya form by character ID.
+                # With no role the formation task searches the original caster.
+                if (op.get('name')=='阿米娅' and not op.get('role')
+                        and actual['id'] in ('char_1001_amiya2','char_1037_amiya3')):
+                    form_mismatch.add(len(adjacency))
+                    bad.append('阿米娅当前不是默认术师形态')
+                    continue
                 if op.get('role'):
                     role=roles.get(op['role'].lower(),op['role'].upper())
                     if chars.get(actual['id'],{}).get('profession')!=role:continue
@@ -265,7 +425,7 @@ def match_job(doc,box,allow_support=False,chars=None):
             empty.append(len(adjacency))
         adjacency.append(options)
     support=None
-    if reasons and allow_support and len(empty)==1:
+    if reasons and allow_support and len(empty)==1 and empty[0] not in form_mismatch:
         borrow=_support_slot(slots[empty[0]])
         if borrow is not None:support=(empty[0],borrow)
     if reasons and support is None:return {'status':'blocked','reasons':reasons,'assignment':[]}
@@ -275,7 +435,10 @@ def match_job(doc,box,allow_support=False,chars=None):
     def solve(k):
         if k==len(order):return True
         i=order[k]
-        for oid,op,unknown in sorted(adjacency[i],key=lambda x:len(x[2])):
+        def preference(option):
+            elite,level=strength[option[0]]
+            return (len(option[2]),-elite,-level)
+        for oid,op,unknown in sorted(adjacency[i],key=preference):
             if oid in used:continue
             used.add(oid);assignment[i]={'slot':slots[i]['name'],'id':oid,'operator':op,'unknown':unknown}
             if solve(k+1):return True
@@ -289,6 +452,8 @@ def match_job(doc,box,allow_support=False,chars=None):
                            'unknown':['助战干员待借用'],'support':True,'support_opers':copy.deepcopy(borrow)}
     items=[assignment[i] for i in range(len(slots))]
     result={'status':'trial_required','reasons':list(dict.fromkeys(r for a in items for r in a['unknown'])) or ['首次执行需要演习验证'], 'assignment':items}
+    weak=sum(strength.get(a['id'])==(0,1) for a in items if not a.get('support'))
+    if weak:result['untrained_count']=weak
     if support:
         result.update(needs_support=True,support_slot=support[0])
         result['reasons']=[f'缺 1 名干员，演习时借用助战：{names_text}']+[r for r in result['reasons'] if r!='助战干员待借用']

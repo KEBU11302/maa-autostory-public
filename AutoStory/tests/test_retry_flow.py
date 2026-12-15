@@ -33,7 +33,8 @@ class RetryFlowTests(unittest.TestCase):
         store.search.return_value=extra or [];store.last_search={'pages':4,'exhausted':True,'stop_reason':'exhausted'}
         def download(item,code,mode):
             path=self.root/f'{item["id"]}.json';path.write_text('{}')
-            return path,{'stage_name':code,'opers':[],'actions':[{'type':'SkillDaemon','pre_delay':item['id']}]},''
+            return path,{'stage_name':code,'minimum_required':'v6.0.0','opers':[],
+                         'actions':[{'type':'SkillDaemon','pre_delay':item['id']}]},''
         store.download.side_effect=downloader or download
         calls=[];checkpoints=[]
         with ExitStack() as stack:
@@ -98,7 +99,7 @@ class RetryFlowTests(unittest.TestCase):
             bad={'1':None,'2':[],'3':{}}
             action={'type':'SkillDaemon'}
             if url.rsplit('/',1)[-1] in bad:action['timeout']=bad[url.rsplit('/',1)[-1]]
-            return {'content':json.dumps({'stage_name':'DV-1','difficulty':1,'actions':[action],'opers':[]})}
+            return {'content':json.dumps({'stage_name':'DV-1','minimum_required':'v6.0.0','difficulty':1,'actions':[action],'opers':[]})}
         store.get=detail
         result=self.execute([stage('DV-1',[1,2,3,4])],downloader=store.download)
         self.assertIsNone(result['error'])

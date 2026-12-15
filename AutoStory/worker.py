@@ -18,11 +18,17 @@ def execute(args):
     else:
         from autostory.device import Device,Vision
         from autostory.navigation import Navigator
+        auto_config=None
+        if args.action=='auto-jobs':
+            from autostory.auto_jobs import load_config
+            auto_config=load_config()
         with DeviceLock():
             if args.action=='diagnose':
                 from autostory.diagnostics import run_diagnostics
                 run_diagnostics();return
-            d=Device()
+            from autostory.common import settings
+            cold_start=('mumu' in settings() and args.action not in ('scan-current','run-current','fight'))
+            d=Device(launch=True) if cold_start else Device()
             # All resource writes happen under both locks, before vision/core
             # load. The local archive must match the installed core and tasks.
             from autostory.common import MAA,assert_gui_idle
@@ -31,9 +37,78 @@ def execute(args):
             resources=ensure_resources(MAA,DATA,check_stop)
             log(f'MAA 资源自检：{resources["status"]}，自动修复 {resources["net_writes"]} 项')
             v=Vision()
+            # 代理作战先只读校验进度；未通关或非法请求不得启动游戏。
+            if args.action=='fight':
+                from autostory import proxy_fight
+                progress=proxy_fight.load_progress()
+                proxy_fight.validate_request(args.chapter,args.mode,args.times,progress)
             from autostory.startup import ensure_ready
-            ensure_ready(d,v,allow_launch=args.action!='scan-current',
-                         allow_settlement=args.action in ('run','run-all','resume-all'))
+            allow_settlement=(args.action in ('run','run-all','resume-all') or
+                              (auto_config is not None and auto_config['push']!='none'))
+            if args.action=='run-backlog':
+                from autostory.backlog import open_attempts
+                allow_settlement=bool(open_attempts(read_json(DATA/'backlog.json',{}).get('budget',{})))
+            on_event=False
+            if args.action=='run-event':
+                from autostory.active_event import event_screen
+                on_event=event_screen(d,v)
+            if not on_event:
+                ensure_ready(d,v,allow_launch=args.action not in ('scan-current','run-current'),
+                             allow_settlement=allow_settlement)
+            if args.action=='fight':
+                # 代理指挥只重复刷已确认通关的普通关：不刷新干员、不扫描、
+                # 不检索/演习作业，也不进入 Copilot。
+                # 校验已通过：先给界面一个明确的代理作战状态，再连接 MAA 核心。
+                workflow.update('proxy',chapter=args.chapter,code=args.chapter,mode='normal',
+                                message=f'代理作战 {args.chapter} ×{args.times}')
+                from autostory.core import Core
+                core=Core(d)
+                try:result=proxy_fight.run_proxy(core,args.chapter,args.times,progress=progress)
+                finally:core.close()
+                result['message']=f'代理作战完成：{args.chapter} ×{args.times}'
+                log(f'代理作战结束：{args.chapter} ×{args.times} 状态 {result.get("status")}')
+                return result
+            if args.action=='auto-jobs':
+                # Native MAA daily tasks first, then an optional hand-off to the
+                # existing full-directory runner under the same device lock.
+                from autostory.auto_jobs import run_jobs
+                from autostory.controller import Runner
+                from autostory.core import Core
+                nav=Navigator(d,v);nav.startup_recovery=True
+                core=Core(d);nav.core=core
+                try:
+                    job_result=run_jobs(core,auto_config,run_id=getattr(args,'run_id',None))
+                    if auto_config['push']=='none':
+                        return {**job_result,'message':job_result['message'],
+                                'summary':{'auto_jobs':job_result}}
+                    from autostory.dashboard import resume_info
+                    campaign=read_json(DATA/'campaign-results.json',{})
+                    resume=resume_info(campaign,False)
+                    mode=auto_config['push']
+                    if mode=='resume' and not resume.get('available'):
+                        raise RuntimeError('无法继续上轮全目录：'+str(resume.get('reason') or '检查点不可用'))
+                    continue_previous=mode=='resume' or (mode=='smart' and resume.get('available'))
+                    runner=Runner(core,nav)
+                    from autostory.recovery import PracticeBudgetExhausted
+                    try:
+                        runner.run_all(resume=continue_previous)
+                    except PracticeBudgetExhausted:
+                        from autostory.completion import summarize_execution
+                        from autostory.campaign import catalogue
+                        completion=summarize_execution(catalogue(),read_json(DATA/'progress.json',{}),
+                            ['ALL'],runner.last_ledger)
+                    else:
+                        completion=getattr(runner,'last_completion',None)
+                        if not isinstance(completion,dict) or completion.get('state') not in ('done','partial','budget_exhausted'):
+                            raise RuntimeError('推图结束结果未确认，进度已保留')
+                    completion['auto_jobs']=job_result
+                    completion['push_mode']=mode
+                    completion['push_resumed']=bool(continue_previous)
+                    push_message=completion.get('message') or '全目录推图结束'
+                    completion['message']=job_result['message']+'；'+push_message
+                    return completion
+                finally:
+                    core.close()
             if args.action=='refresh':
                 from autostory.core import Core
                 core=Core(d)
@@ -66,10 +141,39 @@ def execute(args):
                     nav.core=core
                     try:
                         runner=Runner(core,nav)
+                        if args.action=='run-backlog':
+                            from autostory.backlog import run_backlog
+                            return run_backlog(nav,runner,getattr(args,'run_id',None))
+                        if args.action=='run-event':
+                            from autostory.active_event import run_event
+                            return run_event(nav,runner)
                         from autostory.recovery import PracticeBudgetExhausted
                         try:
                             if args.action=='run-all':runner.run_all()
                             elif args.action=='resume-all':runner.run_all(resume=True)
+                            elif args.action=='run-pending':
+                                from autostory.controller import box_is_stale,chapter_budget
+                                from autostory.story_zones import on_target_map
+                                from autostory.campaign import catalogue
+                                box=read_json(DATA/'operators.json',{})
+                                ledger=chapter_budget(args.chapter,automatic=not getattr(args,'resume_chapter',False))
+                                if ledger is not None:
+                                    runner.recover_previous_failures()
+                                    log(f'接续第 {args.chapter} 章，保留剩余 {ledger["sanity"]} 理智预算')
+                                if (isinstance(box,dict) and box.get('own_opers') and not box_is_stale(box)
+                                        and on_target_map(*nav.observe(),args.chapter,catalogue()['profiles'])):
+                                    runner.run(args.chapter,box=box,current_map=True,pending_only=True,budget_state=ledger)
+                                else:
+                                    runner.run(args.chapter,pending_only=True,budget_state=ledger)
+                            elif args.action=='run-current':
+                                from autostory.story_zones import on_target_map
+                                from autostory.campaign import catalogue
+                                if not on_target_map(*nav.observe(),args.chapter,catalogue()['profiles']):
+                                    raise RuntimeError('当前地图与所选章节不符或未读到两个关卡编号，未操作')
+                                box=read_json(DATA/'operators.json',{})
+                                if not isinstance(box,dict) or not box.get('own_opers'):
+                                    raise RuntimeError('当前地图推图需要已保存的干员快照；请先更新干员')
+                                runner.run(args.chapter,box=box,current_map=True)
                             else:runner.run(args.chapter)
                         except PracticeBudgetExhausted:
                             from autostory.completion import summarize_execution
@@ -83,13 +187,24 @@ def execute(args):
                     finally:core.close()
 
 
+def build_parser():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('action',choices=['refresh','scan','scan-current','scan-all','plan','run','run-all','resume-all','diagnose','verify-raid','fight','auto-jobs','run-current','run-pending','run-event','run-backlog'])
+    parser.add_argument('--chapter',default='DV')
+    parser.add_argument('--mode',default='normal')
+    parser.add_argument('--times',type=int,default=1)
+    parser.add_argument('--accepted-ns',type=int,default=None)
+    parser.add_argument('--resume-chapter',action='store_true',help='补打时延续本章已用额度')
+    return parser
+
+
 def main():
     entry_ns=time.time_ns()
-    parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=['refresh','scan','scan-current','scan-all','plan','run','run-all','resume-all','diagnose','verify-raid'])
-    parser.add_argument('--chapter',default='DV')
-    parser.add_argument('--accepted-ns',type=int,default=None)
-    args=parser.parse_args()
+    args=build_parser().parse_args()
+    if args.action=='run-event':args.chapter='DS'
+    if args.action=='run-backlog':args.chapter='ALL'
+    if args.resume_chapter and args.action!='run-pending':
+        raise ValueError('--resume-chapter 只能用于 run-pending')
 
     # The server passes the time at which it accepted the HTTP action.  A CLI
     # invocation uses process entry time, so an older STOP is reset but a STOP
@@ -109,6 +224,7 @@ def main():
     identity=make_identity(args.action,args.chapter)
     identity['accepted_ns']=accepted_ns
     run_id=identity['run_id']
+    args.run_id=run_id
     try:
         # Claim order is significant: lock/threshold -> claim file -> status.
         write_claim(DATA,identity)

@@ -65,9 +65,14 @@ ALLOWED_POST_ACTIONS = frozenset(
         "scan-all",
         "plan",
         "run",
+        "run-pending",
+        "run-event",
+        "run-backlog",
+        "run-current",
         "run-all",
         "resume-all",
         "diagnose",
+        "auto-jobs",
         "stop",
     }
 )
@@ -88,6 +93,10 @@ ACTION_LABELS = {
     "scan-all": "扫描全目录",
     "plan": "筛选作业",
     "run": "分区推图",
+    "run-pending": "补打未通关",
+    "run-event": "限时活动连推",
+    "run-backlog": "旧关自动补打",
+    "run-current": "从当前地图推图",
     "run-all": "全目录推图",
     "resume-all": "续跑全目录",
     "verify-raid": "突袭实机验收",
@@ -103,6 +112,7 @@ WORKFLOW_LABELS = {
     "planning": "筛选作业",
     "practice": "演习中",
     "formal": "正式作战",
+    "auto_jobs": "自动作业",
     "verify": "结果核验",
     "verification": "结果核验",
     "running": "后台运行中",
@@ -352,8 +362,13 @@ def workflow_summary(state: object) -> tuple[str, str]:
             "scan-all": "scan",
             "plan": "planning",
             "run": "running",
+            "run-pending": "running",
+            "run-event": "running",
+            "run-backlog": "running",
+            "run-current": "running",
             "run-all": "running",
             "resume-all": "running",
+            "auto-jobs": "auto_jobs",
             "diagnose": "verify",
         }.get(action, "")
         if not phase or str(status.get('state')) != 'running':
@@ -1307,6 +1322,10 @@ class AutoStoryDesktop:
             "Sidebar.TButton", SIDEBAR_PANEL, SIDEBAR_TEXT, SIDEBAR_BORDER,
             "#2A4D46", "#22433D", "#233C38", "#7E958F", self.f10, (11, 6),
         )
+        flat_button(
+            "SidebarSmall.TButton", SIDEBAR_PANEL, SIDEBAR_TEXT, SIDEBAR_BORDER,
+            "#2A4D46", "#22433D", "#233C38", "#7E958F", self.f9, (6, 5),
+        )
 
         style.configure(
             "TEntry",
@@ -1441,9 +1460,13 @@ class AutoStoryDesktop:
             self.btn_scan,
             self.btn_plan,
             self.btn_run,
+            self.btn_pending,
+            self.btn_event,
+            self.btn_backlog,
             self.btn_ops,
             self.btn_run_all,
             self.btn_resume,
+            self.btn_auto_jobs,
         ]
         self._sync_page_chrome(self.coverage_tab)
         self._apply_button_states()
@@ -1632,6 +1655,7 @@ class AutoStoryDesktop:
         buttons = tk.Frame(actions, bg=SIDEBAR)
         buttons.grid(row=1, column=0, sticky="ew")
         buttons.columnconfigure(0, weight=1)
+        buttons.columnconfigure(1, weight=1)
         self.btn_run_all = ttk.Button(
             buttons,
             text="全目录推图",
@@ -1639,13 +1663,20 @@ class AutoStoryDesktop:
             style="Accent.TButton",
         )
         self.btn_run_all.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        self.btn_auto_jobs = ttk.Button(
+            buttons,
+            text="自动作业",
+            command=lambda: self._post_command("auto-jobs", "ALL", "自动作业"),
+            style="SidebarSmall.TButton",
+        )
+        self.btn_auto_jobs.grid(row=1, column=0, sticky="ew")
         self.btn_resume = ttk.Button(
             buttons,
             text="继续上轮全目录",
             command=lambda: self._post_command("resume-all", "ALL", "继续上轮全目录"),
-            style="Sidebar.TButton",
+            style="SidebarSmall.TButton",
         )
-        self.btn_resume.grid(row=1, column=0, sticky="ew")
+        self.btn_resume.grid(row=1, column=1, sticky="ew")
 
         self.budget_var = tk.StringVar(value="正在读取预算设置…")
         self.budget_label = tk.Label(
@@ -1769,6 +1800,18 @@ class AutoStoryDesktop:
             style="Quiet.TButton",
         )
         self.btn_web.grid(row=0, column=1)
+        self.btn_event = ttk.Button(
+            actions, text="限时活动连推",
+            command=lambda: self._post_command("run-event", "DS", "限时活动连推"),
+            style="Small.TButton",
+        )
+        self.btn_event.grid(row=0, column=2, sticky="w", padx=(6, 0))
+        self.btn_backlog = ttk.Button(
+            actions, text="旧关自动补打",
+            command=lambda: self._post_command("run-backlog", "ALL", "旧关自动补打"),
+            style="Small.TButton",
+        )
+        self.btn_backlog.grid(row=0, column=3, sticky="w", padx=(6, 0))
 
     def _build_telemetry(self, parent: tk.Frame) -> None:
         band = tk.Frame(
@@ -1890,6 +1933,11 @@ class AutoStoryDesktop:
             command=lambda: self._post_command("run", self._selected_chapter(), "本分区推图"),
             style="Small.TButton",
         )
+        self.btn_pending = ttk.Button(
+            row, text="补打未通关",
+            command=lambda: self._post_command("run-pending", self._selected_chapter(), "补打未通关"),
+            style="Small.TButton",
+        )
         self.btn_ops = ttk.Button(
             row,
             text="更新干员",
@@ -1903,14 +1951,7 @@ class AutoStoryDesktop:
             (5, self.btn_ops),
         ):
             button.grid(row=0, column=column, sticky="w", padx=(0, 5))
-        tk.Label(
-            row,
-            text="仅作用于当前章节",
-            bg=BG,
-            fg=MUTED,
-            font=self.f8,
-            anchor="e",
-        ).grid(row=0, column=6, sticky="e")
+        self.btn_pending.grid(row=0, column=6, sticky="w")
 
     def _build_content(self, parent: tk.Frame) -> None:
         card = tk.Frame(

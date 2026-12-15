@@ -24,22 +24,83 @@ def map_groups(texts,profiles):
 def same_zone(target,observed,profiles):
     wanted=profiles.get(target,{})
     zones=set(wanted.get('zones',()))
-    return bool(zones) and any(profiles[name].get('base',name)==wanted.get('base',target)
-        and zones==set(profiles[name].get('zones',())) for name in observed)
+    preferred=wanted.get('zone_entry')
+    for name in observed:
+        profile=profiles.get(name,{})
+        if profile.get('base',name)!=wanted.get('base',target):continue
+        if zones!=set(profile.get('zones',())):continue
+        # TL normal/EX/TR intentionally share the same zone captions. Their
+        # preferred entry cards are different, so equal captions alone must not
+        # turn one difficulty layer into another.
+        if preferred and profile.get('zone_entry')!=preferred:continue
+        return True
+    return False
 
 
 def text_button(texts,prefix,profile):
     labels={fold(label) for label in profile.get('zones',())}
     labels|={'EX'+label for label in tuple(labels)}
+    preferred=fold(profile.get('zone_entry','')) if profile.get('zone_entry') else ''
+    if preferred:labels={preferred}
     # Exact English captions are independent evidence for the decorated PV tabs.
     labels.update({'PV-EX':('SPLENDIDACAVALCATA',),'PV-S':('DECADANZA',)}.get(prefix,()))
     candidates=[]
     for t in texts:
-        if (t.get('score',0)<.9 or not 570<t.get('y',0)<710 or
-                not 10<t.get('x',0)<1265 or fold(t.get('text','')) not in labels):continue
+        value=fold(t.get('text',''))
+        footer=570<t.get('y',0)<710
+        # A preferred TL card can sit higher than the normal zone footer
+        # (长冬初青 is around y=546); only that exact declared card may use the
+        # wider vertical range.
+        allowed=footer or (preferred and value==preferred and 380<t.get('y',0)<710)
+        if (t.get('score',0)<.9 or not allowed or
+                not 10<t.get('x',0)<1265 or value not in labels):continue
         if any(abs(t['x']-p['x'])<55 and abs(t['y']-p['y'])<45 for p in candidates):continue
         candidates.append(t)
     return candidates[0] if len(candidates)==1 else None
+
+
+def on_target_map(image, texts, prefix, profiles):
+    """Distinct operation codes must place this frame in one exact group."""
+    from .home_observation import navigation_regions
+    return (navigation_regions(texts,image)[0]=='map'
+            and map_groups(texts,profiles)=={prefix})
+
+
+def reuse_story(nav, prefix, profiles, observation):
+    """Stay on a known map, or enter a uniquely identified card once."""
+    from .home_observation import navigation_regions,story_overview_regions
+    from . import nav_hints
+    profile=profiles[prefix]
+    base=profile.get('base',prefix)
+    def inspect(image,texts):
+        page=navigation_regions(texts,image)[0]
+        if page=='map':
+            observed=map_groups(texts,profiles)
+            if len(observed)!=1:return None,None
+            current=next(iter(observed))
+            if profiles[current].get('base',current)!=base:return None,None
+            if observed=={prefix}:return 'arrived',None
+        elif page!='story_overview' or not story_overview_regions(texts,profile):
+            return None,None
+        if not profile.get('zone_entry'):return None,None
+        return page,text_button(texts,prefix,profile)
+    page,button=inspect(*observation)
+    if not page:return False
+    if page!='arrived':
+        if not button:raise RuntimeError(f'{prefix} 当前活动页未确认唯一分区按钮，未点击')
+        nav.d.invalidate_frame()
+        check_stop()
+        fresh_page,fresh=inspect(*nav.observe())
+        if (fresh_page!=page or not fresh
+                or any(abs(fresh[k]-button[k])>8 for k in ('x','y'))):
+            raise RuntimeError(f'{prefix} 分区按钮在观察期间变化，未点击')
+        check_stop()
+        nav.d.tap(fresh['x'],fresh['y'],.8)
+        nav.await_state(lambda im,tx:on_target_map(im,tx,prefix,profiles),prefix+' 分区地图')
+    nav._last_story_base=base
+    nav_hints.clear_missing(base)
+    log(f'已核对 {prefix} 地图，直接从当前页面继续')
+    return True
 
 
 def icon_button(image,prefix,observed):

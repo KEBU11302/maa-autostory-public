@@ -33,19 +33,81 @@ def entry_command(*args):
     if getattr(sys,'frozen',False):return [sys.executable,*map(str,args)]
     return [sys.executable,'-u',str(Path(__file__).resolve()),*map(str,args)]
 
+def _service_version_matches(current):
+    from autostory import __version__
+    reported=str((current or {}).get('version','')).strip()
+    # Health responses before the version field was introduced are still the
+    # same protocol; explicit mismatches are the actionable upgrade case.
+    return not reported or reported == __version__
+
+
+def replace_idle_stale_service(root,url,current):
+    """Stop an idle helper from an older package, never a running task.
+
+    Upgrades reuse the same loopback port and account runtime.  Without this
+    check a new EXE silently attaches to the old server and serves the old UI.
+    The PID is accepted only when it reports this exact root, is not running a
+    task, and its executable is the packaged helper inside that root.
+    """
+    from autostory import __version__
+    try:
+        with local_urlopen(url+'/api/state',timeout=3) as response:
+            state=json.load(response)
+    except Exception as error:
+        raise RuntimeError('检测到旧版后台，但无法确认其任务状态；请手动关闭旧版后再启动') from error
+    status=state.get('status') if isinstance(state,dict) else {}
+    if state.get('running') or (isinstance(status,dict) and status.get('state')=='running'):
+        raise RuntimeError('旧版后台仍有任务在运行；请等待结束后再启动新版，未终止任何任务')
+    pid=current.get('pid')
+    executable=current.get('executable')
+    if type(pid) is not int or not executable:
+        raise RuntimeError('旧版后台身份信息不完整；请手动关闭旧版后再启动')
+    expected=Path(executable).resolve()
+    allowed_name='MAA自动推图助手.exe'
+    try:inside=expected.is_relative_to(root.resolve()) and expected.name==allowed_name and expected.is_file()
+    except OSError:inside=False
+    if not inside:
+        raise RuntimeError('旧版后台进程身份无法确认；请手动关闭旧版后再启动')
+    from ctypes import wintypes
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    kernel.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD];kernel.OpenProcess.restype=wintypes.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+    kernel.TerminateProcess.argtypes=[wintypes.HANDLE,wintypes.UINT];kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+    handle=kernel.OpenProcess(0x1001,False,pid)
+    if not handle:raise RuntimeError('无法打开旧版后台进程；请手动关闭旧版后再启动')
+    try:
+        size=wintypes.DWORD(32768);buf=ctypes.create_unicode_buffer(size.value)
+        if not kernel.QueryFullProcessImageNameW(handle,0,buf,ctypes.byref(size)):
+            raise RuntimeError('无法核验旧版后台进程路径；请手动关闭旧版后再启动')
+        if Path(buf.value).resolve()!=expected:
+            raise RuntimeError('旧版后台 PID 与可执行文件不一致；未终止任何进程')
+        if not kernel.TerminateProcess(handle,0):raise RuntimeError('终止旧版空闲后台失败；请手动关闭后再启动')
+    finally:kernel.CloseHandle(handle)
+    deadline=time.monotonic()+12
+    while time.monotonic()<deadline:
+        if health(url,root) is None:break
+        time.sleep(.2)
+    else:raise RuntimeError('旧版后台未在限定时间内退出；请手动关闭后再启动')
+    try:
+        with (root/'runtime'/'service-upgrade.log').open('a',encoding='utf-8') as out:
+            out.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} stopped idle {current.get("version")} pid={pid}, starting {__version__}\n')
+    except OSError:pass
+
+
 def ensure_service(root,url,timeout=35):
     from autostory.runtime_state import TaskLock
     current=health(url,root)
-    if current:return current
+    if current and _service_version_matches(current):return current
     lock=TaskLock(root/'runtime'/'server-start.lock');deadline=time.monotonic()+timeout
     while not lock.acquire():
         current=health(url,root)
-        if current:return current
+        if current and _service_version_matches(current):return current
         if time.monotonic()>deadline:raise RuntimeError('另一个启动过程尚未就绪，请稍后再试')
         time.sleep(.25)
     try:
         current=health(url,root)
-        if current:return current
+        if current and _service_version_matches(current):return current
+        if current:replace_idle_stale_service(root,url,current)
         with (root/'runtime'/'desktop-server.log').open('ab') as out:
             child_env={**os.environ,'PYINSTALLER_RESET_ENVIRONMENT':'1'}
             process=subprocess.Popen(entry_command('--server','--root',root),cwd=root,

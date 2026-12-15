@@ -4,10 +4,72 @@ from .common import DATA,now,write_json
 from .home_observation import navigation_regions
 from .recovery import PracticeFailure,recover_practice
 
+class StalledExercise:
+    """Read-only guard for a native task still waiting on a two-star result.
+
+    It cannot report a pass. Core.run stops the native task in its finally
+    block before the caller is allowed to handle a practice loss.
+    """
+    def __init__(self,device,vision,code):
+        self.device,self.vision,self.code=device,vision,code
+        self.start=None
+        self.disabled=False
+        self.next_check=None
+        self.first=None
+        self.evidence=DATA/'screens'/'exercise-stalled'/f'{time.time_ns()}-{code}'
+
+    def event(self,event):
+        d=event.get('details',{})
+        task=d.get('task')
+        tid=event.get('taskid')
+        if event.get('msg')==20002 and task in ('BattleStartExercise','BattleStartNormal','BattleStartRaid'):
+            if self.start or task!='BattleStartExercise' or tid is None or event.get('taskchain')!='Copilot':
+                self.disabled=True
+            else:self.start=event
+        if not self.start or tid!=self.start['taskid'] or event.get('taskchain')!='Copilot':return
+        if event.get('msg') in (10000,10002):self.disabled=True
+        if (self.next_check is None and event.get('msg')==20003 and event.get('what')=='ExceededLimit'
+                and task=='BattlePauseCancel' and type(d.get('exec_times')) is int
+                and type(d.get('max_times')) is int and 0<d['max_times']<=d['exec_times']):
+            self.limit=event
+            self.next_check=time.monotonic()+8
+
+    def poll(self):
+        if self.disabled or self.next_check is None or time.monotonic()<self.next_check:return
+        from .navigation import header_matches,is_settlement
+        from .resilient_ocr import OCRBackendChanged
+        import cv2
+        self.next_check=time.monotonic()+4
+        image=self.device.shot()
+        roi=(30,240,310,160)
+        medal=self.vision.match(image,'StageDrops-Stars-2',roi,.92)
+        if not medal or self.vision.match(image,'StageDrops-Stars-3',roi,.88):
+            self.first=None
+            return
+        try:texts=self.vision.texts(image)
+        except OCRBackendChanged:
+            self.first=None
+            return
+        if not is_settlement(texts) or not header_matches(texts,self.code):
+            self.first=None
+            return
+        current={'at':now(),'match':medal,'texts':texts}
+        self.evidence.mkdir(parents=True,exist_ok=True)
+        cv2.imencode('.png',image)[1].tofile(str(self.evidence/('1.png' if self.first else '0.png')))
+        if self.first is None:
+            self.first=current
+            self.next_check=time.monotonic()+1
+            return
+        write_json(self.evidence/'result.json',dict(start=self.start,limit=self.limit,frames=[self.first,current]))
+        raise PracticeFailure(f'{self.code} 演习中断后两次核对均为二星，结束本次演习',self.evidence)
+
 def exercise_abort(events):
+    return _pause_abort(events,'BattleStartExercise')
+
+def _pause_abort(events,expected):
     starts=[(i,e) for i,e in enumerate(events) if e.get('msg')==20002 and
             e.get('details',{}).get('task') in ('BattleStartExercise','BattleStartRaid','BattleStartNormal')]
-    if len(starts)!=1 or starts[0][1]['details']['task']!='BattleStartExercise':return None
+    if len(starts)!=1 or starts[0][1]['details']['task']!=expected:return None
     start_index,start=starts[0];task_id=start.get('taskid')
     if task_id is None or start.get('taskchain')!='Copilot':return None
     for i,event in enumerate(events):
@@ -20,6 +82,34 @@ def exercise_abort(events):
                        and e.get('taskchain')=='Copilot'),None)
         if complete:return {'start':start,'limit':event,'complete':complete}
     return None
+
+def check_aborted_formal(nav,prefix,code,mode,events):
+    """A return to the map is never a win. Only resolve a confirmed non-clear."""
+    from .campaign import catalogue
+    from .common import check_stop
+    from .recovery import FormalFailure
+    from .story_zones import on_target_map
+    expected={'normal':'BattleStartNormal','raid':'BattleStartRaid'}.get(mode)
+    if not expected:return
+    proof=_pause_abort(events,expected)
+    if not proof or any(e.get('msg') in (0,1,10000) for e in events):return
+    evidence=DATA/'screens/formal-aborts'/f'{time.time_ns()}-{code}-{mode}'
+    check_stop()
+    image,texts=nav.observe(str(evidence/'return'))
+    if not on_target_map(image,texts,prefix,catalogue()['profiles']):return
+    write_json(evidence/'callbacks.json',proof)
+    # Read the exact detail twice. Leave the paid reservation untouched even
+    # if the current client returns some or all of the sanity on failure.
+    first=nav.find(code,mode=mode)
+    check_stop();nav.d.invalidate_frame()
+    second=nav.detail(code,mode)
+    if not all(row.get('code')==code and row.get('mode')==mode
+               and row.get('state')=='uncleared' and row.get('stars')==0 for row in (first,second)):
+        raise RuntimeError('正式作战中断后两次未能确认关卡仍未通关，保留理智预留，禁止自动重发')
+    write_json(evidence/'result.json',dict(at=now(),code=code,mode=mode,observations=[first,second],
+                                         game_result='not_cleared',sanity_spent=None))
+    raise FormalFailure(f'{code} 正式作战中断，已两次核实仍未通关，保留全部理智预留并停止',evidence)
+
 
 def reject_aborted_practice(nav,prefix,code,mode,events):
     abort=exercise_abort(events)

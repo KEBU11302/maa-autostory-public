@@ -103,12 +103,12 @@ class NetworkRetryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.store.cache=Path(tmp)
             for value in (None,[],{},True,float('inf'),float('nan'),-1,-.5,1.5,'bad'):
-                doc={'stage_name':'DV-1','difficulty':1,'actions':[{'type':'SkillDaemon','timeout':value}]}
+                doc={'stage_name':'DV-1','minimum_required':'v6.0.0','difficulty':1,'actions':[{'type':'SkillDaemon','timeout':value}]}
                 with patch.object(self.store,'get',return_value={'content':json.dumps(doc)}):
                     with self.assertRaises(ValueError):self.store.download({'id':1},'DV-1')
                 self.assertEqual(list(self.store.cache.iterdir()),[])
             for action,expected in (({'type':'SkillDaemon'},180000),({'type':'SkillDaemon','timeout':500},500),({'type':'SkillDaemon','timeout':300000},180000)):
-                doc={'stage_name':'DV-1','difficulty':1,'actions':[action]}
+                doc={'stage_name':'DV-1','minimum_required':'v6.0.0','difficulty':1,'actions':[action]}
                 with patch.object(self.store,'get',return_value={'content':json.dumps(doc)}):
                     path,saved,digest=self.store.download({'id':2},'DV-1')
                 self.assertEqual(saved['actions'][0]['timeout'],expected);self.assertTrue(path.exists())

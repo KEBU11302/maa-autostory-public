@@ -47,6 +47,12 @@ def _read(device, vision):
     after = foreground(device)
     page = navigation_regions(texts,image)[0]
     observed = classify(texts, after if before == after else None, page)
+    if before == after == GAME and observed['state'] in ('unknown', 'loading', 'download'):
+        from .startup_controls import client_update_button
+        button = client_update_button(image, texts)
+        if button:
+            observed = dict(state='update_confirm', reason=button['text'],
+                            progress=observed.get('progress'), button=button)
     if observed['state']=='login_start':
         from .startup_controls import start_button
         observed['button']=start_button(image,texts,vision)
@@ -93,9 +99,11 @@ class _Supervisor:
         self.observed = {}
         self.trace = []
         self.taps = 0
+        self.download_retries = 0
         self.last_tap_state = None
         self.core_runs = 0
         self.launches = 0
+        self.installing_update = False
         self.button_label = None
         self.started_at = now()
 
@@ -145,7 +153,11 @@ class _Supervisor:
         state = self.observed['state']
         identity=(state,(self.observed.get('button') or {}).get('text'))
         if self.last_tap_state == identity:return
-        if self.taps >= 6:raise StartupError('启动确认次数超过上限，已保留断点')
+        retry = identity[1] == '重试资源下载'
+        if retry and self.download_retries >= 8:
+            raise StartupError('资源下载多次出错，已保留断点')
+        if not retry and self.taps - self.download_retries >= 6:
+            raise StartupError('启动确认次数超过上限，已保留断点')
         # Re-read immediately before input; never replay coordinates from an
         # earlier frame or a dialog that has changed underneath us.
         expected = self.observed.get('button')
@@ -158,13 +170,17 @@ class _Supervisor:
         check_stop()
         self.record('confirming')
         self.device.tap(button['x'], button['y'], .5)
+        if state == 'install_confirm' and button['text'] == '更新':
+            self.installing_update = True
         self.taps += 1
+        if retry:self.download_retries += 1
         self.last_tap_state = identity
         self.trace.append(dict(at=now(), state=state, tap=[button['x'],button['y']], label=button['text']))
         self.record('running')
 
     def launch(self):
-        if self.launches:raise StartupError('启动游戏后又返回模拟器桌面，已保留现场')
+        if self.launches and not (self.launches == 1 and self.installing_update):
+            raise StartupError('启动游戏后又返回模拟器桌面，已保留现场')
         fresh=self.observe()
         if fresh['state']!='launcher':return
         check_stop()
@@ -172,6 +188,7 @@ class _Supervisor:
                         '-c','android.intent.category.LAUNCHER','1')
         self.device.invalidate_frame()
         self.launches+=1
+        self.installing_update=False
         self.trace.append(dict(at=now(),state='launcher',launch=GAME))
         self.record('running')
 

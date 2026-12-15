@@ -30,6 +30,87 @@ def failure_screen(texts):
     return any(token in words for token in ('任务失败','行动失败','演习失败','MISSIONFAILED'))
 
 
+def proxy_unlocked(image,texts,code):
+    from .navigation import is_settlement,header_matches
+    from .startup_controls import _unique
+    import cv2,numpy as np
+    if not code or not isinstance(image,np.ndarray) or image.shape!=(720,1280,3):return False
+    if not is_settlement(texts) or not header_matches(texts,code):return False
+    if not _unique(texts,'可以使用代理指挥了',(1060,193,1140,222)):return False
+    mask=cv2.threshold(cv2.cvtColor(image[236:276,1081:1121],cv2.COLOR_BGR2GRAY),192,255,cv2.THRESH_BINARY)[1]
+    expected=np.zeros_like(mask)
+    cv2.circle(expected,(20,20),12,255,-1)
+    cv2.polylines(expected,[np.int32([[13,20],[17,24],[26,15]])],False,0,3)
+    return np.count_nonzero(mask & expected)/np.count_nonzero(mask | expected)>.8
+
+def story_action(texts,code):
+    """Return the next step for a verified story caption, never a battle start."""
+    import re
+    from .campaign import stage_info
+    story=code in ('DS-ST-1','DS-ST-2','DS-ST-3')
+    if not story and not stage_info(code).get('active_only'):return
+    top=''.join(str(i['text']).replace(' ','') for i in texts if 990<i['x']<1265 and 28<i['y']<76)
+    if '跳过' not in top or '自动' not in top:return
+    confirm=any('是否跳过剧情' in i['text'] and 580<i['x']<700 and 440<i['y']<485 for i in texts)
+    if not confirm:return 'open'
+    title=''.join(str(i['text']).replace(' ','') for i in texts if 255<i['x']<1025 and 239<i['y']<278)
+    if re.search(r'(?<![A-Z0-9-])'+re.escape(code)+r'(?![0-9-])',title) and (story or '行动后' in title):
+        return 'skip'
+    return 'unknown'
+
+
+def support_invite_cancel(image,texts,code):
+    """Locate only the dismiss X in the post-settlement support invitation."""
+    from .navigation import header_matches,is_settlement
+    import cv2,numpy as np,re
+    if not code or not isinstance(image,np.ndarray) or image.shape!=(720,1280,3):return None
+    if not is_settlement(texts) or not header_matches(texts,code):return None
+    prompt=[t for t in texts if re.fullmatch(r'是否添加.{1,40}为好友[？?]',t.get('text','').strip())
+            and 990<t.get('x',0)<1160 and 252<t.get('y',0)<276 and .93<=t.get('score',0)<=1]
+    if len(prompt)!=1:return None
+    # Both white circles are present. Match the diagonal cross on the left
+    # and the tick on the red half. Never return the right-hand position.
+    for x in (978,1182):
+        mask=cv2.threshold(cv2.cvtColor(image[284:324,x-20:x+20],cv2.COLOR_BGR2GRAY),192,255,cv2.THRESH_BINARY)[1]
+        expected=np.zeros_like(mask)
+        cv2.circle(expected,(20,20),12,255,-1)
+        if x==978:
+            cv2.line(expected,(16,16),(24,24),0,3)
+            cv2.line(expected,(16,24),(24,16),0,3)
+        else:
+            b,g,r=map(int,image[306,1217])
+            if r-max(b,g)<40:return None
+            cv2.polylines(expected,[np.int32([[13,20],[17,24],[26,15]])],False,0,3)
+        if np.count_nonzero(mask & expected)/np.count_nonzero(mask | expected)<.80:return None
+    return (978,304)
+
+
+def result_sync_retry(image,texts):
+    """Only the two-button, error-0 battle record synchronization dialog."""
+    import cv2,numpy as np,re
+    from .startup_controls import _unique
+    if (not isinstance(image,np.ndarray) or image.shape!=(720,1280,3) or len(texts)!=3
+            or not _unique(texts,'战斗记录未能成功同步到神经网络',(605,272,675,294))
+            or not _unique(texts,'是否重试？',(605,312,675,334))):return None
+    if not any(re.fullmatch(r'[（(]错误号[：:]0[）)]',str(t.get('text','')).replace(' ',''))
+               and 605<t['x']<675 and 354<t['y']<374 and .8<=t.get('score',0)<=1 for t in texts):return None
+    # Require the black cancel half and red confirm half with the correct
+    # cutouts. A similarly worded one-button dialog is not an eligible target.
+    for x,cancel in ((443,True),(843,False)):
+        b,g,r=map(int,image[495,x+67])
+        if (max(b,g,r)>75 if cancel else (r<85 or r-max(b,g)<60)):return None
+        roi=image[465:525,x-30:x+30]
+        mask=cv2.threshold(cv2.cvtColor(roi,cv2.COLOR_BGR2GRAY),192,255,cv2.THRESH_BINARY)[1]
+        expected=np.zeros_like(mask)
+        cv2.circle(expected,(30,30),19,255,-1)
+        if cancel:
+            cv2.line(expected,(24,23),(37,36),0,6)
+            cv2.line(expected,(24,36),(37,23),0,6)
+        else:cv2.polylines(expected,[np.int32([[20,31],[26,37],[40,24]])],False,0,5)
+        if np.count_nonzero(mask & expected)/np.count_nonzero(mask | expected)<.86:return None
+    return (843,495)
+
+
 def recover_practice(nav, code, mode, prefix, attempts=48, timeout=30):
     """Only acknowledge a known loss with its explicit continue prompt.
 

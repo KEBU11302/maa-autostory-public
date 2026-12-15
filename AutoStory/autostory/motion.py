@@ -108,8 +108,8 @@ def textured_regions(image, rois, minimum=TEXTURE_MIN_STD):
 def settle(capture, check_stop, wait, *, timeout=3.5, interval=.15,
            confirmations=2, clock=time.monotonic, rois=(),kind='fixed'):
     """Require consecutive stable comparisons. Never inject input while waiting."""
-    if kind not in ('fixed','map'):raise ValueError('Unknown settling mode')
-    if kind=='map' and len(rois)<2:raise ValueError('Map settling requires two known labels')
+    if kind not in ('fixed','map','anchors'):raise ValueError('Unknown settling mode')
+    if kind in ('map','anchors') and len(rois)<2:raise ValueError('Anchored settling requires two known labels')
     compare=map_motion if kind=='map' else frame_motion
     region_signature=map_signature if kind=='map' else signature
     started = clock()
@@ -132,13 +132,20 @@ def settle(capture, check_stop, wait, *, timeout=3.5, interval=.15,
             local=[compare(a,b) for a,b in zip(previous_regions,regions)]
             drift=[compare(a,b) for a,b in zip(anchors,regions)]
             # The anchor prevents a succession of tiny moves passing as stationary.
-            stable=metrics['textured'] and all(r['stable'] for r in local+drift)
+            # Event maps and animated home/overview pages can keep changing
+            # behind known opaque controls. Whenever anchors are supplied, the
+            # controls gate stability; only unanchored fixed pages use the
+            # whole-frame comparison.
+            if kind in ('map','anchors') or rois:
+                stable=metrics['textured'] and all(r['stable'] for r in local+drift)
+            else:
+                stable=metrics['stable']
             consecutive = consecutive + 1 if stable else 0
             if not stable:anchors=regions
             # An anchor box without pixels can never compare stable. Two such
             # comparisons mean the selection is wrong, not that the page moves:
             # fail fast so the caller re-selects instead of burning the deadline.
-            blank_anchor=kind=='map' and any(r.get('textured') is False for r in local+drift)
+            blank_anchor=(kind in ('map','anchors') or bool(rois)) and any(r.get('textured') is False for r in local+drift)
             blank_streak=blank_streak+1 if blank_anchor else 0
             metrics={**metrics,'stable':stable,'regions':local if rois else [],
                      'anchor_stable':all(r['stable'] for r in drift),'roi_count':len(rois),

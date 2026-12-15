@@ -9,6 +9,13 @@ from pathlib import Path
 from .common import MAA, DATA, log, now, check_stop, assert_gui_idle, read_json, write_json
 from . import workflow
 
+def require_deployment_task(maa):
+    tasks=read_json(Path(maa)/'resource/tasks/tasks.json',{})
+    rule=tasks.get('BattleDeployWhenPause') if isinstance(tasks,dict) else None
+    params=rule.get('specialParams') if isinstance(rule,dict) else None
+    if not isinstance(params,list) or not params or type(params[0]) is not int:
+        raise RuntimeError('MAA 6.21.1 缺少有效的 BattleDeployWhenPause 配置，已阻止部署崩溃，未启动作战')
+
 class CoreTaskError(RuntimeError):
     """A stopped MaaCore task, with this invocation's immutable callbacks."""
     def __init__(self,task,task_id,events):
@@ -34,6 +41,7 @@ class Core:
         self.asst.set_instance_option(InstanceOptionType.kill_on_adb_exit,'0')
         self.asst.set_instance_option(InstanceOptionType.deployment_with_pause,'1')
         if not self.asst.connect(device.adb,device.serial,'General'):raise RuntimeError('MAA 核心连接模拟器失败')
+        self.runtime_version=self.asst.get_version().lstrip('v')
         log(f'MAA {self.asst.get_version()} 已后台连接 {device.serial}')
 
     def callback(self,msg,details,arg):
@@ -53,6 +61,10 @@ class Core:
 
     def run(self, task, params, timeout=600, event_hook=None, poll_hook=None):
         check_stop();assert_gui_idle()
+        # v6.21.1 dereferences this task only at the first deployment. A
+        # newer resource bundle can load successfully while omitting it.
+        if task=='Copilot' and getattr(self,'runtime_version',None)=='6.21.1':
+            require_deployment_task(MAA)
         # The core injects input independently of Device.tap/swipe.
         if hasattr(self,'device'):self.device.invalidate_frame()
         self.asst.stop();self.events=[]
@@ -127,6 +139,11 @@ class Core:
         if old:write_json(DATA/'backups'/f'OperBox-{int(time.time())}.json',old)
         write_json(MAA/'data/OperBoxData.json',result)
         write_json(DATA/'operators.json',result)
+        # OperBox navigation leaves the account on the theme/story selector.
+        # Return to the home screen before the runner starts chapter entry;
+        # otherwise the first map observation can see a moving title page.
+        if hasattr(self,'device'):
+            Navigator(self.device,vision).home()
         log(f'已刷新并写回 MAA 干员快照：{len(opers)} 名，{result["syncTime"]}')
         return result
 

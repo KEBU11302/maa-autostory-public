@@ -36,12 +36,15 @@ class ChapterEntryUnavailable(RuntimeError):
     real walk in this call or from a recent negative hint.
     """
 
-    def __init__(self, base, title, *, cached=False, age_seconds=None):
+    def __init__(self, base, title, *, cached=False, age_seconds=None, story_only=False):
         self.base = base
         self.title = title
         self.cached = bool(cached)
         self.age_seconds = age_seconds
-        if self.cached:
+        self.story_only = story_only
+        if self.story_only:
+            message = f'{title} 当前仅可查阅剧情，关卡尚未整合，保留待补打记录'
+        elif self.cached:
             message = (f'未找到章节入口：{title}'
                        f'（{_minutes(age_seconds)} 分钟前翻查未找到，本次不重复翻查）')
         else:

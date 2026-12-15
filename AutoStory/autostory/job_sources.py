@@ -67,8 +67,10 @@ def archive_documents(source,cache,force=False):
     return result
 
 
-def additional_jobs(cache,force=False,code=None,catalog=None):
-    config=read_json(ROOT/'job-sources.json',{})
+def additional_jobs(cache,force=False,code=None,catalog=None,*,imports_only=False):
+    # The pending-stage path must see edits to jobs-import even if a cached
+    # remote preview matches. Never touch the network for that pass.
+    config={} if imports_only else read_json(ROOT/'job-sources.json',{})
     if not isinstance(config,dict):raise ValueError('job-sources.json必须为对象')
     result=[];reports=[]
     def add(value,origin):
@@ -82,7 +84,8 @@ def additional_jobs(cache,force=False,code=None,catalog=None):
                            'source':origin['name'],'source_url':origin.get('url',''),'provenance':[origin]})
             count+=1
         return count
-    local=[('MAA内置作业',MAA/'resource/copilot'),('本地导入',ROOT/'jobs-import')]
+    local=[('本地导入',ROOT/'jobs-import')]
+    if not imports_only:local.insert(0,('MAA内置作业',MAA/'resource/copilot'))
     for folder in config.get('local_dirs',[]):
         path=Path(folder);local.append(('本地目录',path if path.is_absolute() else ROOT/path))
     for name,folder in local:
@@ -90,8 +93,10 @@ def additional_jobs(cache,force=False,code=None,catalog=None):
         for path in sorted(folder.rglob('*.json')) if folder.exists() else []:
             check_stop();report['files']+=1
             try:report['jobs']+=add(read_json(path),{'name':name,'path':str(path)})
+            except InterruptedError:raise
             except (ValueError,OSError) as exc:report['errors'].append({'path':str(path),'error':str(exc)})
         report['complete']=not report['errors'];reports.append(report)
+    if imports_only:return result,reports
     for source in config.get('github_repositories',[]):
         if source.get('enabled',True) is not True:continue
         report={'name':source.get('name',source.get('repository','GitHub')),'complete':False,'files':0,'jobs':0,'errors':[]}

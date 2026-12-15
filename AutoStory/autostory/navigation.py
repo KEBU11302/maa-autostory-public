@@ -8,6 +8,7 @@ from .common import DATA, log, now, read_json, write_json, check_stop
 from .jobs import Catalog
 from .resilient_ocr import OCRBackendChanged
 from .campaign import catalogue,stage_info
+from .home_observation import navigation_texts
 
 # A recognised title can still fail to open (inertia, a transient overlay).
 # Three fresh verified observations is enough; more only risks repeated taps.
@@ -33,8 +34,13 @@ CHAPTERS={
  'FC':{'title':'照我以火','line':'薪火重燃'},
 }
 for _prefix,_profile in catalogue()['profiles'].items():
-    if _profile['kind']=='side':
+    if _profile['kind']=='side' and not _profile.get('active_only'):
         CHAPTERS[_prefix]={**_profile,**CHAPTERS.get(_prefix,{})}
+
+# TL shares zone captions between normal, EX and TR layers. These entry cards
+# are the positive selectors retained by MAA's StageNavigation templates.
+for _zone,_label in (('TL','残照终尽'),('TL-EX','长冬初青'),('TL-TR','世纪之春')):
+    if _zone in CHAPTERS:CHAPTERS[_zone]['zone_entry']=_label
 
 def norm(s):return re.sub(r'\s+','',s).replace('—','-').replace('–','-')
 
@@ -125,14 +131,14 @@ class Navigator:
             raise ActivityAlreadyComplete(cache[base])
         first=observation if observation is not None else self.observe()
         reading=inspect_full_counter(*first,prefix,CHAPTERS,self.v)
-        if reading is None:return
+        if reading is None:return first
         # Demand a new settled frame, without clicking the entry or a map node.
         self.d.invalidate_frame()
         check_stop()
         second=self.observe()
         recheck=inspect_full_counter(*second,prefix,CHAPTERS,self.v)
-        if recheck is None:return
-        if any(reading[k]!=recheck[k] for k in ('base_group','screen_kind','current','total')):return
+        if recheck is None:return second
+        if any(reading[k]!=recheck[k] for k in ('base_group','screen_kind','current','total')):return second
         check_stop()
         import hashlib
         folder=DATA/'screens'/'activity-complete'/f'{time.time_ns()}-{base}'
@@ -191,6 +197,7 @@ class Navigator:
                     if regions:
                         if page=='sn_detail':selected_sn=sn_detail.classify(labels)
                         if page in ('map','is_overview','sn_detail','sn_map'):self.d.invalidate_frame(regions,kind='map')
+                        elif page=='story_overview':self.d.invalidate_frame(regions,kind='anchors')
                         else:self.d.invalidate_frame(regions)
                         selected_page=page
                 im=self.d.stable_shot(DATA/'screens'/f'{name}.png' if name else None)
@@ -279,14 +286,20 @@ class Navigator:
         return open_terminal(self)
 
     def stories(self):
-        im,t=self.observe()
-        if any('曲谱'==x['text'] for x in t):return
+        # The score screen and collection grid keep animated backgrounds. Their
+        # text identity is sufficient here; the fixed progress tabs are used
+        # when the collection page is already open.
+        im=self.d.shot();t=navigation_texts(self.v,im)
+        if any('\u9ed8\u8ba4\u8fdb\u5ea6'==x['text'] for x in t):return
+        if any('\u66f2\u8c31'==x['text'] for x in t):return
         self.terminal()
         for _ in range(3):
             self.d.tap(318,670,1.2)
-            im,t=self.observe()
-            if any(x['text']=='曲谱' for x in t):return
-        raise RuntimeError('曲谱页面未确认')
+            time.sleep(1.5)
+            check_stop()
+            im=self.d.shot();t=navigation_texts(self.v,im)
+            if any(x['text']=='\u66f2\u8c31' for x in t):return
+        raise RuntimeError('\u66f2\u8c31\u9875\u9762\u672a\u786e\u8ba4')
 
     def _fast_scroll(self,direction,pages):
         """Blind, bounded scroll toward a remembered collection-list position.
@@ -325,7 +338,12 @@ class Navigator:
         if not wanted:return None
         self.stories()
         im,t=self.observe()
-        if not self.click_text('乐章收录',t,exact=True):raise RuntimeError('统一章节列表入口未确认')
+        # stories() reuses an already-open collection grid; do not tap a second
+        # entry or force a home/terminal round-trip in that case.
+        if not any(x['text']=='默认进度' for x in t):
+            if not self.click_text('乐章收录',t,exact=True):raise RuntimeError('统一章节列表入口未确认')
+        # A reused grid can still be scrolling. Verify it again, without a tap,
+        # before assigning the first page number.
         im,t=self.observe()
         if not any(x['text']=='默认进度' for x in t):raise RuntimeError('乐章收录列表未确认')
         pages={};previous=None;stationary=0;page=0;complete=False
@@ -368,11 +386,14 @@ class Navigator:
         update('navigation',chapter=prefix,code='')
         log(f'后台导航到 {prefix}')
         if prefix=='CURRENT':return
+        observed=None
         if prefix in CHAPTERS and getattr(self,'_full_activity_skip_enabled',False) is True:
-            # Check the existing page before any zone selection or activity entry.
-            self._maybe_skip_full_activity(prefix)
+            observed=self._maybe_skip_full_activity(prefix)
         if prefix in CHAPTERS and not self.catalog.stages(prefix):
             raise MapResourcesUnavailable(f'{prefix} 当前 MAA 缺少该分区的战斗地图资源，保留待确认项')
+        if prefix in CHAPTERS and (observed is not None or CHAPTERS[prefix].get('zone_entry')):
+            from .story_zones import reuse_story
+            if reuse_story(self,prefix,CHAPTERS,observed if observed is not None else self.observe()):return
         if prefix=='CW-S':
             from .cw_morse import is_map
             if is_map(*self.observe()):
@@ -388,6 +409,10 @@ class Navigator:
             self._last_story_base=None
         if prefix in CHAPTERS and CHAPTERS[prefix].get('base',prefix)!=prefix:
             base=CHAPTERS[prefix]['base'];self.enter(base)
+            if CHAPTERS[prefix].get('zone_entry'):
+                from .story_zones import reuse_story
+                if reuse_story(self,prefix,CHAPTERS,self.observe()):return
+                raise RuntimeError(f'{prefix} 未确认指定分区入口，未切换')
             from .story_zones import enter_zone
             if enter_zone(self,prefix,CHAPTERS):
                 self._last_story_base=base
@@ -396,9 +421,9 @@ class Navigator:
             if self.visible_stages(t,prefix):
                 self._last_story_base=base
                 return
-            entries=CHAPTERS[prefix].get('zones',[])
-            for label in entries:
-                if self.click_text(label,[x for x in t if x['y']>570],exact=True):
+            for label in CHAPTERS[prefix].get('zones',[]):
+                candidates=[x for x in t if x['y']>570]
+                if self.click_text(label,candidates,exact=True):
                     im,t=self.observe('entry-'+prefix)
                     if self.visible_stages(t,prefix):
                         self._last_story_base=base
@@ -422,9 +447,9 @@ class Navigator:
             nav_hints.clear_missing(prefix)
         else:
             absent=nav_hints.missing(prefix)
+            # Exact map / card evidence was already checked above. A partial
+            # match must not cancel the hint and trigger another list walk.
             if absent is not None:
-                # Only a real targeted lookup writes this hint. Re-walking the
-                # list costs about two minutes, so a recent failure is bounded.
                 raise ChapterEntryUnavailable(prefix,profile['title'],cached=True,age_seconds=absent)
             if isinstance(index,dict):
                 # Index absence is NOT absence: decorative titles are missed by
@@ -432,8 +457,11 @@ class Navigator:
                 log(f'乐章收录索引未收录 {profile["title"]}（索引不据此判定缺席，仍按原流程翻查）')
         self.stories()
         im,t=self.observe()
-        if not self.click_text('乐章收录',t,exact=True):raise RuntimeError('统一章节列表入口未确认')
-        im,t=self.observe()
+        # stories() reuses an already-open collection grid; do not tap a second
+        # entry or force a home/terminal round-trip in that case.
+        if not any(x['text']=='默认进度' for x in t):
+            if not self.click_text('乐章收录',t,exact=True):raise RuntimeError('统一章节列表入口未确认')
+            im,t=self.observe()
         if not any(x['text']=='默认进度' for x in t):raise RuntimeError('乐章收录列表未确认')
         # Unified collection is independent of the currently selected storyline.
         # Retry clicks after scrolling because the first tap can merely stop inertia.
@@ -487,15 +515,22 @@ class Navigator:
         for _ in range(5):
             im,t=self.observe('entry-'+prefix)
             self._maybe_skip_full_activity(prefix,(im,t))
+            if profile.get('zone_entry'):
+                from .story_zones import reuse_story
+                if reuse_story(self,prefix,CHAPTERS,(im,t)):return
             if prefix=='IS' and siracusa.is_overview(t):
                 self._last_story_base='IS'
                 return
             if self.visible_stages(t,prefix):
                 self._last_story_base=profile.get('base',prefix)
                 return
+            from .home_observation import story_only_regions
+            if story_only_regions(t):
+                self._last_story_base=None
+                raise ChapterEntryUnavailable(prefix,profile['title'],story_only=True)
             if self.click_text('进入活动',t):continue
             if self.click_text(['开始探索','进入关卡'],t):continue
-            if any(self.click_text(zone,t,exact=True) for zone in profile.get('zones',[])):continue
+            if not profile.get('zone_entry') and any(self.click_text(zone,t,exact=True) for zone in profile.get('zones',[])):continue
             # Some SideStory home screens use their own named normal-zone buttons.
             if prefix=='CW' and self.click_text(['特里蒙','调查'],t):continue
             if self.click_text(profile['title'],t,exact=True):continue
@@ -581,6 +616,12 @@ class Navigator:
         suffix='-raid' if mode=='raid' else ''
         shot=DATA/'screens'/f'{code}{suffix}-detail.png';cv2.imencode('.png',im)[1].tofile(str(shot))
         result={'code':code,'mode':mode,'layout':layout,'state':state,'stars':stars,'at':now(),'evidence':str(shot),'medals':components,'first_clear_label':first,'cost':cost,'texts':[x['text'] for x in t]}
+        # Only the top-right balance is authoritative. Keep a missing price
+        # distinct from the catalogue fallback used for read-only scans.
+        balances=[int(m[1]) for x in t if x['x']>1050 and 0<x['y']<65
+                  and (m:=re.fullmatch(r'(\d{1,4})/[1-9]\d{0,2}',x['text'].replace(' ','')))]
+        result.update(sanity=balances[0] if len(balances)==1 else None,
+                      displayed_cost=costs[0] if len(costs)==1 else None)
         self.save_stage(result)
         return result
 

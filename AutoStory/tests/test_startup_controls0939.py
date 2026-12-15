@@ -36,8 +36,10 @@ class StartControlTests(unittest.TestCase):
 
     def test_retained_start_and_permission_popup(self):
         vision=Vision(ocr=Mock())
-        for name,expected in [('autonomy0939/startup/5',True),('startup/1793686197378019900',False)]:
-            base=ROOT/'runtime/screens'/name
+        for name,expected in [('startup-login-start',True),('startup-permission-popup',False)]:
+            base=ROOT/'tests/fixtures'/name
+            if not all(base.with_suffix(ext).is_file() for ext in ('.png','.json')):
+                self.skipTest('local startup captures unavailable')
             image=cv2.imdecode(np.fromfile(base.with_suffix('.png'),np.uint8),1)
             data=json.loads(base.with_suffix('.json').read_text('utf-8'))
             texts=data.get('observed',data)['texts']

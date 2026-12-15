@@ -151,7 +151,9 @@ def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,
         results.sort(key=lambda item:(-float(item.get('rating_ratio',0) or 0),-int(item.get('like',0) or 0),str(item['id'])))
         complete=all(s['complete'] for s in meta['sources'])
         meta.update(complete=complete,exhausted=complete,stop_reason='exhausted' if complete else 'source_incomplete',set_members=len(set_ids|extra_ids))
-        write_json(store.cache/f'{code}-{mode}-search.json',results)
+        # A refill deliberately omits this run's attempted IDs. Keep the
+        # unfiltered preview file intact for subsequent runs and other rosters.
+        if not excluded:write_json(store.cache/f'{code}-{mode}-search.json',results)
         return results
     except Exception as exc:
         meta.update(stop_reason='stopped' if isinstance(exc,InterruptedError) else 'error',error=str(exc));raise

@@ -15,7 +15,7 @@
 
 ### 关于 MAA 版本
 
-代码只在少数路径检查版本：作业文档 `minimum_required > 6.20.1` 会被拒绝（`autostory/jobs.py`）；技能升级和干员档案定位在非 6.20.1 上会跳过或报错（`autostory/skill_training.py`、`autostory/operator_details.py`）；旧失败记录迁移也只在 6.20.1 执行（`autostory/controller.py`）。其余主流程没有全局版本断言，但这不等于已经适配其他版本。
+作业执行器使用实际连接的 MaaCore 版本核对作业声明的 `minimum_required`。独立构建的 `JobStore` 默认按 6.20.1 处理。技能升级和干员档案定位仍有 6.20.1 专属限制。0.9.60 在 MAA 6.21.1 上验证过旧关补打，部署前会检查 `BattleDeployWhenPause` 配置。
 
 ## 从源码运行
 
@@ -57,6 +57,8 @@ Copy-Item settings.example.json settings.json
 
 按需修改 `device`（默认 `127.0.0.1:16384`）、`adb_path`（留空时读取 MAA 的 `config/gui.new.json`）、`port`（默认 `18741`）、每轮理智/次数上限和 OCR 后端。`settings.json` 已被 `.gitignore` 忽略；不要提交真实配置、ADB 密钥、截图或日志。`settings.example.json` 里的 `ocr_backend` 默认是 `directml`；没有 DML provider 时会回退 CPU，并在运行记录中写明原因，不会声称已使用 GPU。
 
+可选的 `mumu` 对象使用 `index` 和 `name` 绑定指定模拟器实例，需要在所用 ADB 同目录找到 `MuMuManager.exe`。有第二套桌面 MAA 时，可将 `parallel_gui` 设为其根目录，供任务并发检查使用。`support_unit_when_missing_one` 控制只缺一个位置时能否借助战，默认允许。
+
 ### 4. 准备关卡目录数据
 
 `data/catalogue.json` 未随源码提交；缺少它时，控制台没有完整关卡目录。生成脚本 [`build_catalogue.py`](../AutoStory/build_catalogue.py) 需要：
@@ -67,6 +69,8 @@ Copy-Item settings.example.json settings.json
 - MAA 运行时中的 `resource/Arknights-Tile-Pos/overview.json`
 
 前三个文件来自脚本注明的 ArknightsGameData 数据源，需自行准备与目标客户端匹配的数据，并遵守来源条款。在应用目录运行 `python build_catalogue.py` 后生成本地目录数据。脚本不会自动下载这些输入。
+
+该脚本主要生成常驻目录。限时活动入口只适用于代码中指定的活动和开放时间，另需包含相应 `active_only` 标记、区域编号和关卡 ID 的本地目录及匹配的 MAA 地图。仓库不附带活动数据，普通目录不能直接用于限时连推。
 
 ### 5. 启动
 
@@ -88,6 +92,23 @@ python worker.py run-all
 
 `AutoStory/` 下的 PowerShell/VBS 启动器面向历史打包安装布局，不能代替上述源码环境准备。
 
+### 6. 旧关自动补打
+
+在游戏主页点「旧关自动补打」，或在网页端的「辅助操作」中选择同名入口。该任务不读取章节下拉框。首次使用请先选「扫描未通关关卡」，已有有效扫描记录时可直接补打。命令行可按需单独执行以下任务。
+
+| 命令 | 范围 |
+|---|---|
+| `python worker.py scan-all` | 扫描进度，保留未识别项 |
+| `python worker.py run-backlog` | 按已知缺星记录跨章节补打 |
+| `python worker.py run-pending --chapter 8` | 只补打指定章节 |
+| `python worker.py run-current --chapter 8` | 先自行打开匹配的地图，然后从当前地图推图 |
+
+旧关补打使用现有干员。没有完整干员快照时先尝试刷新。需要消耗理智的关卡在演习前和正式开战前分别检查画面中的理智与价格。只有明确的免费、无演习入口且受支持的普通关可以直接正式作战。程序以正式结算和关卡详情星级共同确认本次通关。
+
+`runtime/backlog.json` 单独保存补打预算、尝试和受阻原因。中断后重新启动会沿用本轮已用额度。若正式作战已开始且结果未确认，保留同关正式结算页以便核验。缺少凭据时程序会停止，避免重复消耗。正常结束后再次启动会建立新预算。候选尝试次数包括编队未通过的情况。实际开战次数以 MAA 的开始记录为准。
+
+「代理作战」用游戏内代理指挥重复已通关的普通关。「一键自动作业」可按配置串联领奖、基建、信用商店和公招，再选择是否衔接全目录推图。请先检查启用项和消耗设置。公招默认关闭。
+
 ## 构建与打包
 
 `python server.py` 只启动回环 HTTP 服务；页面和 API 不依赖桌面窗口或 WebView。实际执行任务时，它启动的 worker 仍需要 MAA 运行时、ADB 和设备。
@@ -96,10 +117,11 @@ python worker.py run-all
 
 ```powershell
 python -m pip install pyinstaller
-powershell -ExecutionPolicy Bypass -File packaging/build_app.ps1 -AppName App-0.9.44
+New-Item -ItemType Directory -Force runtime | Out-Null
+powershell -ExecutionPolicy Bypass -File packaging/build_app.ps1 -AppName App-0.9.60
 ```
 
-`build_app.ps1` 调用 PyInstaller 和 `packaging/AutoStory.spec`。注意：spec 的版本资源来自 `packaging/version.txt`，该文件当前仍写着 0.5.0；历史 0.9.44 构建脚本使用 `packaging/build_fullcounter0944.py` 在 0.9.43 基础上替换模块并复制 `_internal`/`webview`，且依赖未随仓库提供的 `App-0.9.43` 基线。因此，干净 checkout 仅靠 `build_app.ps1` 不能保证复现 0.9.44 发行包；构建前需要自行核对版本元数据和随包资源。另外，frozen 模式把项目根解析为可执行文件父目录的父目录，`web/`、`assets/` 和 MAA 根仍在外层，构建产物不能当作可单独移动的单文件包。
+`build_app.ps1` 调用 PyInstaller 和 `packaging/AutoStory.spec`，版本资源来自 `packaging/version.txt`。构建后保留外层的 `web/`、`assets/`、数据和 MAA 目录。自行构建可直接启动 `App-0.9.60` 内的程序。仓库中的 `active-release.json` 记录维护者构建的校验值，自行构建的文件哈希可能不同。使用带校验的启动器前，请核对本地构建结果与 `runtime/package-manifest.json`，按实际版本、目录和哈希更新本地清单。
 
 ### WebView2 host
 

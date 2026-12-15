@@ -1,16 +1,18 @@
 # MAA 自动推图助手（MAA AutoStory）
 
-> 公开源码快照 · v0.9.44 · 非 MAA 官方项目 · 仓库：<https://github.com/VerticalSearch/maa-autostory-public>
+> 公开源码快照 · v0.9.60 · 非 MAA 官方项目 · 仓库：<https://github.com/KEBU11302/maa-autostory-public>
 
 MAA 自动推图助手是面向《明日方舟》的 Windows 本地辅助工具，通过 MAA 的 Python API 和 ADB 实现关卡扫描、作业匹配、演习及作战结果核验。这是独立社区项目，与 MAA 官方团队无隶属关系。
 
 **源码已包含在本仓库中**：核心逻辑在 [`autostory/`](AutoStory/autostory)，任务入口为 [`worker.py`](AutoStory/worker.py)。可点击 GitHub 页面上的 **Code → Download ZIP** 下载，或执行：
 
 ```powershell
-git clone https://github.com/VerticalSearch/maa-autostory-public.git
+git clone https://github.com/KEBU11302/maa-autostory-public.git
 ```
 
-当前源码版本为 **0.9.44**。仓库提供源码与开发文档；运行需要另行准备 MAA、模拟器和本地数据。许可状态见文末。
+**v0.9.60 新增[旧关自动补打](AutoStory/autostory/backlog.py)**。桌面端点「旧关自动补打」，网页端选「辅助操作 → 旧关自动补打」。首次使用请先[准备关卡数据并扫描进度](docs/USAGE.md)。程序会跨章节复查缺星记录，演习满星后再消耗理智。
+
+仓库提供源码和开发文档。运行需要另行准备 MAA、模拟器和本地数据。许可状态见文末。
 
 ## 目录结构
 
@@ -45,6 +47,13 @@ README.md     项目介绍
 - **本地控制面**：网页或桌面窗口显示进度、日志和停止按钮；服务只绑定回环地址。
 - **可选 GPU OCR**：配置可请求 DirectML；运行库缺少 DML provider 时会回退 CPU 并记录原因。
 
+### 本版的自动补打范围
+
+- 已识别的主线与往期活动普通关、突袭关可进入补打队列。程序会复查关卡、难度、星级和理智。未扫描或未确认的关卡保留原状态。
+- 同一关尝试两份作业后，若还有其他可负担的目标，先让其他关卡尝试，再回头继续。程序记录失败作业和对应阵容，避免重复尝试。
+- MAA 明确确认某个技能等级不足时，程序可在作者指定的替补组内重新匹配，并按配置借用一名助战。旧关补打不会自动升级干员、用理智药或源石。
+- 本版在 MAA v6.21.1 上验证了 R8-9 突袭的替补重选、演习、正式作战与地图满星复查。固定编队、地图缺失、仅开放剧情和部分高难关卡仍有限制。
+
 ## 使用与文档
 
 | 需要做什么 | 入口 |
@@ -56,7 +65,7 @@ README.md     项目介绍
 
 程序依赖 Windows、MAA 运行时、ADB 和模拟器，关卡数据需自行准备。当前源码不等于完整安装包，也不保证全章节无人值守通关；具体限制见使用指南。
 
-通过 [Issues](https://github.com/VerticalSearch/maa-autostory-public/issues) 反馈问题或建议，请附版本、环境、复现步骤和脱敏日志。
+通过 [Issues](https://github.com/KEBU11302/maa-autostory-public/issues) 反馈问题或建议，请附版本、环境、复现步骤和脱敏日志。
 
 ## 许可与第三方权利
 

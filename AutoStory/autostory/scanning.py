@@ -168,7 +168,8 @@ def _brief(names,limit=8):
 
 
 def scan_all(nav):
-    book=catalogue();previous=read_json(DATA/'scan-report.json',{})
+    from .campaign import permanent_book
+    book=permanent_book(catalogue());previous=read_json(DATA/'scan-report.json',{})
     if not isinstance(previous,dict):previous={}
     if previous:write_json(DATA/'backups'/f'scan-{time.time_ns()}.json',previous)
     progress=read_json(DATA/'progress.json',{})

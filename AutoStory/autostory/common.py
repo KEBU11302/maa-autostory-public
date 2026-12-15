@@ -120,6 +120,7 @@ def settings():
 _GUI_TAIL = 500_000
 _GUI_LOCK = threading.Lock()
 _GUI_CACHE = {'config': None, 'timers': False, 'log': None, 'offset': 0, 'running': False, 'mark': -1}
+_OTHER_GUI_CACHE = _GUI_CACHE.copy()
 
 
 def _file_stamp(path):
@@ -131,33 +132,35 @@ def _file_stamp(path):
     return (str(path), stat.st_mtime_ns, stat.st_size, getattr(stat, 'st_ino', 0))
 
 
-def _gui_timers_enabled(path):
+def _gui_timers_enabled(path, cache=None):
+    if cache is None:cache=_GUI_CACHE
     stamp = _file_stamp(path)
-    if stamp is None or stamp != _GUI_CACHE['config']:
+    if stamp is None or stamp != cache['config']:
         cfg = read_json(path, {})
-        _GUI_CACHE['timers'] = any(t.get('IsEnabled') for t in cfg.get('Timers', {}).get('List', []))
-        _GUI_CACHE['config'] = stamp
-    return _GUI_CACHE['timers']
+        cache['timers'] = any(t.get('IsEnabled') for t in cfg.get('Timers', {}).get('List', []))
+        cache['config'] = stamp
+    return cache['timers']
 
 
-def _gui_running(path):
+def _gui_running(path, cache=None):
     """Last ``[RunningState]`` within gui.log's 500 KB tail, reading only bytes
     appended since the previous call. A truncated/replaced log is re-read."""
+    if cache is None:cache=_GUI_CACHE
     stamp = _file_stamp(path)
     if stamp is None:
-        _GUI_CACHE.update(log=None, offset=0, running=False, mark=-1)
+        cache.update(log=None, offset=0, running=False, mark=-1)
         return False
-    previous = _GUI_CACHE['log']
+    previous = cache['log']
     if stamp == previous:
-        return _GUI_CACHE['running']
+        return cache['running']
     size = stamp[2]
     floor = max(0, size - _GUI_TAIL)
     grown = (previous is not None and previous[0] == stamp[0] and previous[3] == stamp[3]
-             and previous[2] <= size and floor <= _GUI_CACHE['offset'] <= size)
+             and previous[2] <= size and floor <= cache['offset'] <= size)
     # Outside the incremental case behave exactly like a fresh tail read. A
     # state line that has since left the tail no longer counts, as before.
-    start = _GUI_CACHE['offset'] if grown else floor
-    running, mark = (_GUI_CACHE['running'], _GUI_CACHE['mark']) if grown else (False, -1)
+    start = cache['offset'] if grown else floor
+    running, mark = (cache['running'], cache['mark']) if grown else (False, -1)
     if mark < floor:
         running, mark = False, -1
     with Path(path).open('rb') as f:
@@ -172,7 +175,7 @@ def _gui_running(path):
         if '[RunningState]' in line and 'Idle:' in line:
             running, mark = 'to false' in line, start + end
             break
-    _GUI_CACHE.update(log=stamp, offset=start + cut + 1, running=running, mark=mark)
+    cache.update(log=stamp, offset=start + cut + 1, running=running, mark=mark)
     return running
 
 
@@ -186,6 +189,13 @@ def assert_gui_idle():
     with _GUI_LOCK:
         timers = _gui_timers_enabled(MAA / 'config/gui.new.json')
         running = _gui_running(MAA / 'debug/gui.log')
+        other = settings().get('parallel_gui')
+        if other and Path(other).is_absolute() and Path(other) != MAA:
+            # The user's desktop launcher can run a newer GUI in parallel.
+            # Its logs and timer configuration are independent of this core.
+            second = Path(other)
+            timers = timers or _gui_timers_enabled(second / 'config/gui.new.json',_OTHER_GUI_CACHE)
+            running = running or _gui_running(second / 'debug/gui.log',_OTHER_GUI_CACHE)
     if timers:
         raise RuntimeError('MAA 定时任务已启用；为避免争抢模拟器，请先关闭定时执行')
     if running:

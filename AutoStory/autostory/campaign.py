@@ -9,6 +9,13 @@ def catalogue():
 def stage_info(code,mode='normal'):
     return catalogue()['stages'].get(code+':'+mode,{})
 
+def permanent_book(book):
+    """Time-limited maps cannot be entered through the archived story menu."""
+    if not any(p.get('active_only') for p in book['profiles'].values()):return book
+    return {**book,
+            'profiles':{g:p for g,p in book['profiles'].items() if not p.get('active_only')},
+            'stages':{k:s for k,s in book['stages'].items() if not s.get('active_only')}}
+
 def formal_without_practice(stage):
     """A free, ordinary stage with no exercise entry: the formal run is its test.
 

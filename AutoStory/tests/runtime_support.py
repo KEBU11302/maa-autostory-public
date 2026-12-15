@@ -162,7 +162,7 @@ def make_project():
     shutil.copy2(CANDIDATE_DIR / 'autostory' / 'campaign.py', pkg / 'campaign.py')
     shutil.copy2(CANDIDATE_DIR / 'server.py', root / 'server.py')
     shutil.copy2(CANDIDATE_DIR / 'autostory' / 'runtime_state.py', pkg / 'runtime_state.py')
-    for name in ('workflow.py','dashboard.py'):
+    for name in ('workflow.py','dashboard.py','auto_jobs.py'):
         shutil.copy2(CANDIDATE_DIR / 'autostory' / name, pkg / name)
     (root / 'web').mkdir()
     (root / 'web' / 'index.html').write_text('<html>__TOKEN__</html>', encoding='utf-8')
