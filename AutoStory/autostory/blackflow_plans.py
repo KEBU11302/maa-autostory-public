@@ -48,6 +48,8 @@ RANGED_ALTERNATIVES = {
     "趁火打劫": "34R 33U 21R 43L",
     # Intercept nearer to the spawns, leaving the centre clear for healing.
     "生存习性": "53R 44R 55R 34R",
+    # Face across the two lanes. Facing left leaves the lower exit uncovered.
+    "虫虫游戏厅": "83L 92D 84L 95U",
 }
 
 

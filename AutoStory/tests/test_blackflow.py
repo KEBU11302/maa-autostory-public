@@ -539,7 +539,7 @@ class Decisions(unittest.TestCase):
         self.assertEqual([[5, 3], [6, 4]], [c["location"] for c in alt["deploy_plan"][:2]])
 
     def test_multi_lane_carry_and_medic_reach_the_blockers(self):
-        tiles = [[dict(buildableType=3, tileKey="tile_road") for _ in range(7)] for _ in range(7)]
+        tiles = [[dict(buildableType=3, tileKey="tile_road") for _ in range(11)] for _ in range(7)]
         for y in (3, 5):
             tiles[y][0]["tileKey"] = "tile_end"
         groups = set(plans.BLOCK + plans.RANGE + plans.SECOND + plans.HEAL)
@@ -549,17 +549,30 @@ class Decisions(unittest.TestCase):
 
         def reach(step, offsets):
             a, b = step["location"]
-            dx, dy = {"up": (0, -1), "right": (1, 0), "left": (-1, 0)}[step["direction"]]
+            dx, dy = {"up": (0, -1), "right": (1, 0), "left": (-1, 0), "down": (0, 1)}[step["direction"]]
             return {(a + dx*x - dy*y, b + dy*x + dx*y) for x, y in offsets}
 
-        for name, variant in (("生存习性", "guard"), ("生存习性", "ranged"), ("趁火打劫", "ranged")):
+        lanes = {"生存习性": {3, 5}, "趁火打劫": {1, 4}, "虫虫游戏厅": {3, 4}}
+        for name, variant in (("生存习性", "guard"), ("生存习性", "ranged"),
+                              ("趁火打劫", "ranged"), ("虫虫游戏厅", "ranged")):
             order = plans.plan(name, variant, tiles, groups, plans.alternate(name, variant))["deploy_plan"]
             carry = next(s for s in order if s["groups"] == plans.RANGE)
             heal = next(s for s in order if s["groups"] == plans.HEAL)
             guards = {tuple(s["location"]) for s in order if s["groups"] in (plans.BLOCK, plans.SECOND)}
             self.assertTrue(guards <= reach(carry, wine))
             self.assertTrue(guards | {tuple(carry["location"])} <= reach(heal, stream))
-            self.assertEqual({3, 5} if name == "生存习性" else {1, 4}, {y for x, y in guards})
+            self.assertEqual(lanes[name], {y for x, y in guards})
+
+    def test_one_cancel_requires_high_loss_for_a_retest_after_winning(self):
+        row = completed()
+        b = row["battles"][0]
+        b.update(name="虫虫游戏厅", verified=False, voided=[0])
+        self.assertEqual([], list(samples([row], "p", 5, include_rejections=True)))
+        b.update(assess([11, 11, 8, 5]))
+        self.assertEqual([], list(samples([row], "p", 5)))
+        history = list(samples([row], "p", 5, include_rejections=True))
+        self.assertTrue(history[0]["retest"])
+        self.assertEqual("ranged", select(history, b["name"], "r1"))
 
     def test_rescued_win_schedules_a_different_formation_without_adding_a_win(self):
         row = completed()

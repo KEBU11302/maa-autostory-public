@@ -151,7 +151,7 @@ def samples(results, profile, difficulty, *, include_rejections=False):
                     yield dict(b, blocked=True)
                 elif (include_rejections and (complete or failed) and b["outcome"] == "win"
                       and b["variant"] == "guard" and alternate(b["name"], "ranged")
-                      and len(set(b["voided"])) >= 2):
+                      and (len(set(b["voided"])) >= 2 or b.get("costly"))):
                     # A successful rescue does not establish that the formation worked.
                     yield dict(b, retest=True)
             elif complete and b["verified"] and b["outcome"] in ("win", "loss"):
