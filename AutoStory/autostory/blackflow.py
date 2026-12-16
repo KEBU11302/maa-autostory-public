@@ -1,0 +1,293 @@
+"""One isolated MaaCore process per BlackFlow run. Default action is an offline preview."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import time
+import uuid
+
+from . import workflow
+from .blackflow_plans import build_overlay, candidates, fingerprint
+from .blackflow_stats import key, samples, select, summarize
+from .common import (DATA, MAA, ROOT, DeviceLock, arm_stop_threshold, assert_gui_idle,
+                     check_stop, log, now, read_json, write_json)
+from .core import Core, require_deployment_task
+from .runtime_state import TaskLock, clear_claim, make_identity, task_running, write_claim
+
+BASE = DATA / "blackflow"
+OPENINGS = {
+    "wine": ("指挥分队", "取长补短", "酒神", True),
+    "mechanic": ("特勤分队", "稳扎稳打", "机械师", False),
+}
+TARGET = 5
+
+
+def parameters(opening):
+    squad, roles, name, support = OPENINGS[opening]
+    # Preserve the selected difficulty. Only a matching settlement enters the comparison.
+    return dict(theme="BlackFlow", mode=0, difficulty=-1, squad=squad, roles=roles,
+                core_char_list=[dict(name=name, use_support=support)],
+                use_nonfriend_support=support, investment_enabled=False, starts_count=1,
+                stop_at_max_level=True, stop_at_final_boss=False,
+                blackflow_strategy="ending1", refresh_trader_with_dice=False)
+
+
+def profile_id(params, version):
+    return fingerprint([params, version])
+
+
+def results(base):
+    rows = [read_json(p) for p in base.glob("*/result.json")]
+    return sorted(rows, key=lambda r: r["started_at"])
+
+
+def portal(image, maa):
+    import cv2
+    import numpy as np
+    folder = maa / "resource/template/Roguelike/BlackFlow"
+    def score(name, roi):
+        template = folder / ("BlackFlow@Roguelike@" + name + ".png")
+        t = cv2.imdecode(np.fromfile(template, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if t is None or any(i < j for i, j in zip(roi.shape, t.shape)):
+            return -1
+        return float(cv2.matchTemplate(roi, t, cv2.TM_CCOEFF_NORMED).max())
+    return (image.shape[:2] == (720, 1280) and
+            score("StartExplore", image[530:, 958:]) >= .88 and
+            score("Continue", image[530:, 900:]) < .85 and score("Abandon", image) < .88)
+
+
+def binary_version():
+    with (MAA / "MaaCore.dll").open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()[:16]
+
+
+def process_run(folder, params, version, state, started_at, mode="adaptive"):
+    manifest = read_json(folder / "manifest.json", {})
+    path = folder / "events.ndjson"
+    events = []
+    if path.exists():
+        with path.open(encoding="utf8") as f:
+            events = [json.loads(line) for line in f if line.strip()]
+    debug = folder / "maa/debug/asst.log"
+    if debug.is_file():
+        with debug.open(encoding="utf8", errors="replace") as f:
+            summary = summarize(events, f, manifest)
+    else:
+        summary = summarize(events, (), manifest)
+    opener = params["core_char_list"][0]["name"]
+    if state == "done" and (folder / "hud").is_dir():
+        try:
+            from .blackflow_hp import annotate
+            annotate(folder, MAA, summary["battles"])
+        except Exception as error:
+            # Optional HUD analysis must never discard the callback/settlement evidence.
+            summary["hp_error"] = str(error)
+    summary.update(state=state, mode=mode, started_at=started_at, version=version, opener=opener,
+                   profile=profile_id(params, version), core_seen=opener in summary["recruits"][:3])
+    write_json(folder / "result.json", summary)
+    return summary
+
+
+def run_one(folder, args):
+    from .device import Device
+    from .startup import GAME, foreground
+    from .blackflow_report import publish
+
+    check_stop()
+    assert_gui_idle()
+    if task_running(DATA):
+        raise RuntimeError("已有任务运行")
+    require_deployment_task(MAA)
+    d = Device()
+    if args.serial and d.serial != args.serial:
+        raise RuntimeError("模拟器发生变化，停止后续探索")
+    if foreground(d) != GAME or not portal(d.shot(folder / "before.png"), MAA):
+        raise RuntimeError("未确认黑流树海的开始探索按钮，保留当前画面")
+    params = parameters(args.opening)
+    write_json(folder / "params.json", params)
+    # Use a hash of the running binary as the version boundary even for custom builds.
+    version = binary_version()
+    history = results(BASE)
+    past = list(samples(history, profile_id(params, version), TARGET))
+    def choose(name, revision):
+        return "native" if args.native else select(past, name, revision)
+
+    manifest = build_overlay(MAA, folder / "overlay", choose)
+    write_json(folder / "manifest.json", manifest)
+    if not manifest:
+        raise RuntimeError("未找到兼容地图，未开局")
+    ident = make_identity("roguelike", "BlackFlow")
+    ident["accepted_ns"] = args.accepted
+    state, message = "running", "黑流树海 · 准备探索"
+    core = None
+    last, progress, repeats, starts = 0, time.monotonic(), 0, 0
+    battle, fighting, captured = -1, False, 0
+    mode = "native" if args.native else "adaptive"
+    updated = True
+    live = history
+    def status():
+        nonlocal updated, live
+        info = dict(**ident, state=state, message=message, updated=now())
+        if state != "running":
+            info["finished"] = now()
+        write_json(DATA / "status.json", info)
+        write_json(folder / "state.json", info)
+        if state == "running":
+            workflow.update("auto_jobs", message=message)
+            if updated:
+                live = history + [process_run(folder, params, version, state, ident["started"], mode)]
+                updated = False
+            publish(BASE, live, message, active=True, target=TARGET)
+
+    def hook(e):
+        nonlocal message, progress, repeats, starts, updated
+        nonlocal battle, fighting, captured
+        k = key(e)
+        if not k:
+            return
+        data = e.get("details") or {}
+        if k in ("Abandon", "AbandonConfirm", "ExitThenAbandon"):
+            raise RuntimeError("检测到放弃探索，已保护存档并停止")
+        if k == "StartExplore":
+            starts += 1
+            if starts > 1:
+                raise RuntimeError("超过单局上限")
+            message = "选择分队和招募干员"
+        elif k == "StageInfo":
+            battle += 1
+            fighting, captured = True, 0
+            message = "作战中 · " + data["name"]
+        elif k in ("RoguelikeCombatEnd", "StageInfoError"):
+            fighting = False
+        elif k == "BlackFlowRoutingDecision":
+            fighting = False
+            message = f"第 {data.get('floor')} 层 · {data.get('node_name')}"
+        elif k in ("MissionCompletedFlag", "MissionFailedFlag", "RoguelikeSettlement"):
+            fighting = False
+            message = {"MissionCompletedFlag": "单关通过", "MissionFailedFlag": "等待结算",
+                       "RoguelikeSettlement": "已读取本局结算"}[k]
+        if e["msg"] == 20002:
+            repeats = repeats + 1 if k == "NextLevel" else 0
+            if repeats >= 12:
+                raise RuntimeError("连续识别楼层，保留现场")
+        if k in ("StartExplore", "StageInfo", "RoguelikeCombatEnd", "BlackFlowRoutingDecision",
+                 "StageInfoError", "RoguelikeSettlement", "MissionFailedFlag2", "MissionFailedFlag",
+                 "MissionCompletedFlag"):
+            progress = time.monotonic()
+            item = {field: e[field] for field in ("time", "msg", "taskchain", "details", "what") if field in e}
+            updated = True
+            with (folder / "events.ndjson").open("a", encoding="utf8") as out:
+                out.write(json.dumps(item, ensure_ascii=False) + "\n")
+            log("黑流树海 " + k + " " + message)
+
+    def poll():
+        nonlocal last, captured
+        t = time.monotonic()
+        if t - progress > 780:
+            raise RuntimeError("长时间未收到关卡进展，保留现场")
+        if t - last >= (6 if fighting else 10):
+            last = t
+            if not d.ready() or foreground(d) != GAME:
+                raise RuntimeError("设备或游戏不在前台")
+            if fighting and captured < 100:
+                from .blackflow_hp import capture
+                capture(folder, battle, d.shot(), time.time_ns())
+                captured += 1
+            status()
+
+    write_claim(DATA, ident)
+    try:
+        workflow.begin(ident["run_id"], "BlackFlow")
+        status()
+        core = Core(d, overlay=folder / "overlay", user_dir=folder / "maa")
+        if foreground(d) != GAME or not portal(d.shot(), MAA):
+            raise RuntimeError("开局前画面发生变化")
+        core.run("Roguelike", params, timeout=5400, event_hook=hook, poll_hook=poll)
+        state, message = "done", "探索任务结束"
+    except BaseException as exc:
+        state = "stopped" if isinstance(exc, InterruptedError) else "error"
+        message = str(exc)
+        raise
+    finally:
+        try:
+            if core:
+                core.close()
+            result = process_run(folder, params, version, state, ident["started"], mode)
+            if state == "done":
+                s = result["settlement"]
+                if not s or result["started"] != 1:
+                    message = "未得到完整新局结算，停止后续探索"
+                elif s.get("difficulty") != TARGET:
+                    message = "实际难度不符，本局不参与优化，停止后续探索"
+                elif s.get("game_pass"):
+                    message = "结局通关，停止后续探索"
+                else:
+                    message = "本局已结算，未通关"
+            status()
+            publish(BASE, history + [result], message, target=TARGET)
+            log(message)
+        finally:
+            try:
+                workflow.end("finished" if state == "done" else state, message)
+            finally:
+                clear_claim(DATA, ident["run_id"])
+    s = result["settlement"] or {}
+    more = (result["started"] == 1 and s.get("difficulty") == TARGET and
+            s.get("game_pass") is False and result["core_seen"] and result["aligned"])
+    write_json(folder / "next.json", {"continue": more, "serial": d.serial})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", action="store_true", help="仅从黑流树海开始探索页运行")
+    parser.add_argument("--runs", type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument("--opening", choices=OPENINGS, default="wine")
+    parser.add_argument("--native", action="store_true", help="对照组，仅使用原版部署")
+    parser.add_argument("--accepted", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--serial", help=argparse.SUPPRESS)
+    parser.add_argument("--child", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not args.run:
+        from .blackflow_report import publish
+        history = results(BASE)
+        names = [n for n, _, _ in candidates(MAA)]
+        print(f"可用候选地图 {len(names)} 张，已记录 {len(history)} 局。未启动游戏。")
+        if not task_running(DATA):
+            publish(BASE, history, "离线报告", target=TARGET)
+        return
+    if args.child:
+        if not re_full_id(args.child) or not args.accepted:
+            parser.error("invalid trial")
+        arm_stop_threshold(args.accepted)
+        with TaskLock(DATA / "alltasks.lock"), DeviceLock():
+            folder = BASE / args.child
+            folder.mkdir(parents=True, exist_ok=False)
+            run_one(folder, args)
+        return
+    accepted = time.time_ns()
+    arm_stop_threshold(accepted)
+    serial = ""
+    for _ in range(args.runs):
+        check_stop()
+        token = uuid.uuid4().hex
+        # MaaCore configuration is process-global. A clean child is required for rollback.
+        cmd = [sys.executable, "-u", "-m", "autostory.blackflow", "--run", "--child", token,
+               "--accepted", str(accepted), "--opening", args.opening, "--serial", serial]
+        if args.native:
+            cmd.append("--native")
+        subprocess.run(cmd, cwd=ROOT, check=True)
+        decision = read_json(BASE / token / "next.json", {})
+        if not decision.get("continue"):
+            break
+        serial = decision["serial"]
+
+
+def re_full_id(token):
+    return len(token) == 32 and all(c in "0123456789abcdef" for c in token)
+
+
+if __name__ == "__main__":
+    main()

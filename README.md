@@ -10,6 +10,8 @@ MAA 自动推图助手是面向《明日方舟》的 Windows 本地辅助工具�
 git clone https://github.com/KEBU11302/maa-autostory-public.git
 ```
 
+**[黑流树海自动优化](AutoStory/BLACKFLOW.md)** 提供独立的[源码入口](AutoStory/autostory/blackflow.py)。它根据每局的部署记录、单关结果和生命值变化，为下次探索选择部署顺序。当前覆盖前三层的 17 张常规地图，仍在进行实战验证。
+
 **v0.9.60 新增[旧关自动补打](AutoStory/autostory/backlog.py)**。桌面端点「旧关自动补打」，网页端选「辅助操作 → 旧关自动补打」。首次使用请先[准备关卡数据并扫描进度](docs/USAGE.md)。程序会跨章节复查缺星记录，演习满星后再消耗理智。
 
 仓库提供源码和开发文档。运行需要另行准备 MAA、模拟器和本地数据。许可状态见文末。

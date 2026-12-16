@@ -1,0 +1,89 @@
+"""Local HTML progress and per-profile evidence. No network or game controls."""
+from __future__ import annotations
+
+from collections import defaultdict
+from html import escape
+import os
+from statistics import mean
+
+from .blackflow_stats import samples, select
+from .common import now, read_json, write_json
+
+LABELS = {"guard": "地面先手", "ranged": "高台先手", "native": "原版", "uncovered": "未覆盖",
+          "win": "通过", "loss": "失败", "unknown": "待核验"}
+
+
+def table(columns, rows):
+    def row(values, tag):
+        return "<tr>" + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in values) + "</tr>"
+    return ("<div><table><thead>" + row(columns, "th") + "</thead><tbody>"
+            + "".join(row(values, "td") for values in rows) + "</tbody></table></div>")
+
+
+def totals(rows):
+    fights = [b for row in rows for b in row["battles"] if b["outcome"] != "unknown"]
+    settlements = [r["settlement"] for r in rows]
+    return [len(rows), f'{sum(b["outcome"] == "win" for b in fights)} / {len(fights)}',
+            f'{mean(s["floor"] for s in settlements):.2f}',
+            sum(s["boss"] > 0 for s in settlements),
+            sum(s["game_pass"] is True for s in settlements)]
+
+
+def publish(base, history, message, active=False, target=5):
+    base.mkdir(parents=True, exist_ok=True)
+    stamp = now()
+    groups = defaultdict(list)
+    for row in history:
+        s = row.get("settlement") or {}
+        if (row["state"] == "done" and row["started"] == 1 and s.get("difficulty") == target
+                and row["core_seen"] and all(type(s.get(k)) is int for k in ("floor", "boss"))
+                and isinstance(s.get("game_pass"), bool)):
+            groups[(row["profile"], row["opener"], row.get("mode", "adaptive"))].append(row)
+    overview, changes, recent = [], [], []
+    for (profile, opener, mode), runs in groups.items():
+        name = {"adaptive": "自动选策", "native": "原版对照", "reference": "历史原版"}[mode]
+        overview.append([opener + " · " + name, profile[:6], *totals(runs)])
+    for profile, opener in sorted({(p, o) for p, o, _ in groups}):
+        history_slice = list(samples(history, profile, target))
+        for name, rev in sorted({(b["name"], b["revision"]) for b in history_slice}):
+            past = [b for b in history_slice if b["name"] == name and b["revision"] == rev]
+            def score(v):
+                items = [b for b in past if b["variant"] == v]
+                return f'{sum(b["outcome"] == "win" for b in items)} / {len(items)}' if items else "—"
+            changes.append([opener, name, score("guard"), score("ranged"), score("native"),
+                            sum(bool(b.get("costly")) for b in past),
+                            LABELS[select(past, name, rev)], rev[:6]])
+    for row in history[-12:][::-1]:
+        for b in reversed(row["battles"]):
+            commands = " → ".join(x[0] for x in b.get("commands", [])[:6])
+            hp = f'{b["hp_start"]} → {b["hp_last"]}' if "hp_drop" in b else "—"
+            kind = {"battle_normal": "普通", "battle_elite": "紧急", "hide_battle": "隐藏"}.get(b["node"], "其他")
+            recent.append([(b["at"] or "")[5:19].replace("T", " "), b["floor"] or "—", b["name"],
+                           kind, LABELS[b["variant"]], LABELS[b["outcome"]],
+                           hp + (" 高损耗" if b.get("costly") else ""),
+                           commands or ("通用部署" if b.get("generic") else "无指令证据")])
+    write_json(base / "progress.json", dict(updated=stamp, active=active, message=message,
+                                            overview=overview, decisions=changes, recent=recent))
+    refresh = '<meta http-equiv="refresh" content="8">' if active else ""
+    doc = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">{refresh}
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>黑流树海 · 自动优化</title>
+<style>body{{background:#102226;color:#e6f3ef;font:15px/1.65 "Microsoft YaHei",sans-serif;
+margin:4vh auto;padding:0 18px;max-width:1120px}}small,p,th{{color:#abcbc8}}h1{{margin:4px 0 8px}}
+h2{{font-size:18px;margin:26px 0 10px}}b{{color:#88edce;font-size:18px}}div{{overflow:auto;
+background:#193339;border-radius:10px}}table{{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}}
+td,th{{border-bottom:1px solid #2e4a51;text-align:left;padding:10px 14px;white-space:nowrap}}
+tr:last-child td{{border:0}}p{{font-size:13px}}td:last-child{{white-space:normal;min-width:100px}}</style>
+<small>集成战略　 /　 {stamp[:19].replace('T',' ')}　 /　 {'运行中' if active else '已停止刷新'}</small>
+<h1>沉沦者的黑流树海</h1><b>{escape(message)}</b>
+<h2>保密等级 {target} · 完整新局</h2>
+{table(["方案","配置","结算局数","单关通过 / 已知","平均通过层数","击败首领的局数","通关局数"], overview)}
+<p>按开局和核心版本分组。每局路线和招募可能不同，少量样本不足以证明胜率变化。</p>
+<h2>单图优化 · 通过次数 / 已验证次数</h2>
+{table(["开局","地图","地面先手","高台先手","原版","高损耗","下次建议","策略版本"], changes)}
+<p>只统计已结算且能核对部署的普通作战。未覆盖、紧急作战、等待费用、缺少结果均不参与选策。</p>
+<h2>最近战斗</h2>
+{table(["进入时间","层","地图","节点","计划","单关结果","观测生命值","部署指令（前六次）"], recent[:30])}
+<p>来自本机 MaaCore 事件和日志。部署指令表示核心已尝试操作，单关结果按游戏结算标记确认。</p></html>"""
+    temp = base / f"progress-{os.getpid()}.tmp"
+    temp.write_text(doc, encoding="utf8")
+    os.replace(temp, base / "实时进度.html")

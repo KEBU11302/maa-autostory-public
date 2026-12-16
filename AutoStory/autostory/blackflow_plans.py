@@ -1,0 +1,101 @@
+"""Map-specific candidate plans for BlackFlow. No changes to the installed MAA files."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from .common import read_json, write_json
+
+# Main ground, ranged carry, second ground (often a second exit), healer.
+# xy and facing in MAA's top-left coordinate system. No hardcoded operator names.
+POSITIONS = {
+    "猎犬病原": "33R 32R 23R 24R",
+    "遗忘时间": "12U 22U 13U 23U",
+    "急不可耐": "35R 34R 25R 24R",
+    "灌水贤者": "72L 83L 74L 82D",
+    "虫虫游戏厅": "83L 92L 84L 95L",
+    "无主地": "53L 54L 63L 64L",
+    "本性难移": "83U 73R 84D 74R",
+    "远北猎场": "51D 42R 41R 63U",
+    "枝头陷阱": "62L 61L 72L 63U",
+    "木本玉米": "52L 62L 54D 63L",
+    "预算否决": "74L 63D 75U 85L",
+    "生存习性": "34R 23R 25R 14R",
+    "辟路行进": "41D 51D 52L 61L",
+    "趁火打劫": "24R 33U 11R 15U",
+    "焦土之家": "51D 42R 61D 62L",
+    "黑色逆流": "43D 45U 54D 55U",
+    "圆石技艺": "91L 93U 81L 94U",
+}
+FACING = dict(L="left", R="right", U="up", D="down")
+BLOCK = ["挡人先锋", "情报官", "机械师", "领主", "近卫", "奶盾", "地面阻挡", "其他地面"]
+RANGE = ["益达", "元素", "新能", "高台输出", "速狙", "其他高台"]
+SECOND = ["机械师", "奶盾", "重装", "地面远程", "地面阻挡", "其他地面"]
+HEAL = ["单奶", "群奶", "奶"]
+VARIANTS = ("guard", "ranged", "native")
+
+
+def plan(name, variant, tiles, groups):
+    if variant not in VARIANTS[:2]:
+        raise ValueError(variant)
+    commands = []
+    for token, roles, kind in zip(POSITIONS[name].split(), (BLOCK, RANGE, SECOND, HEAL),
+                                  (1, 2, 1, 2), strict=True):
+        x, y = map(int, token[:2])
+        if not (tiles[y][x]["buildableType"] & kind):
+            raise ValueError(f"{name} 位置失效 {token}")
+        if not set(roles) <= groups:
+            raise ValueError(f"招募分组不兼容 {set(roles) - groups}")
+        commands.append(dict(groups=roles, location=[x, y], direction=FACING[token[2]]))
+    if len({tuple(c["location"]) for c in commands}) != len(commands):
+        raise ValueError(f"{name} 重复站位")
+    # Single-exit maps can heal the first defender before deploying a second.
+    if sum(t["tileKey"] == "tile_end" for row in tiles for t in row) == 1:
+        commands[2:] = reversed(commands[2:])
+    if variant == "ranged":
+        commands[0], commands[1] = commands[1], commands[0]
+    return dict(stage_name=name, deploy_plan=commands)
+
+
+def fingerprint(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def candidates(maa):
+    resource = Path(maa) / "resource"
+    theme = resource / "roguelike/BlackFlow"
+    groups = {g["name"] for g in read_json(theme / "recruitment.json")["priority"]}
+    # Don't replace any upstream stage, including files named differently from their stage.
+    native = {read_json(p)["stage_name"] for p in (theme / "autopilot").rglob("*.json")}
+    tiles = {}
+    for p in (resource / "Arknights-Tile-Pos").glob("ro6_*.json"):
+        m = read_json(p)
+        name = m["name"]
+        if name in POSITIONS and name not in native:
+            tiles.setdefault(name, []).append(m["tiles"])
+    for name, layouts in sorted(tiles.items()):
+        if any(layout != layouts[0] for layout in layouts):
+            continue
+        variants = {v: plan(name, v, layouts[0], groups) for v in VARIANTS[:2]}
+        yield name, fingerprint([layouts[0], variants]), variants
+
+
+def build_overlay(maa, root, choose):
+    resource = Path(root) / "resource"
+    if resource.exists():
+        raise FileExistsError("禁止复用已有策略目录")
+    # Guard both confirmation and entry. Never discard a save for a retry.
+    prefix = "BlackFlow@Roguelike@"
+    guards = {prefix + k: {"action": "Stop", "next": []}
+              for k in ("Abandon", "AbandonConfirm", "ExitThenAbandon")}
+    write_json(resource / "tasks/guard.json", guards)
+    manifest = {}
+    for name, revision, variants in candidates(maa):
+        v = choose(name, revision)
+        if v not in VARIANTS:
+            raise ValueError(v)
+        manifest[name] = {"variant": v, "revision": revision}
+        if v != "native":
+            write_json(resource / "roguelike/BlackFlow/autopilot" / (name + ".json"), variants[v])
+    return manifest
