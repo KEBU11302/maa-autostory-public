@@ -107,6 +107,33 @@ def candidates(maa):
         yield name, revision, variants
 
 
+def pace_defeat(maa, root):
+    """Wait for the first result page instead of tapping through the loading screen."""
+    tasks = Path(maa) / "resource/tasks/Roguelike"
+    base = read_json(tasks / "base.json", {})
+    theme = read_json(tasks / "BlackFlow.json", {})
+    prefix = "BlackFlow@Roguelike@"
+    flag = prefix + "MissionFailedFlag"
+    click = prefix + "ClickToStartPoint"
+    once = prefix + "AutoStoryDefeatWait"
+    before = ["Roguelike@Stages#next", "Roguelike@MissionFailedFlag2", "Roguelike@ClickToStartPoint"]
+    rule = base.get("Roguelike@ClickToStartPoint", {})
+    follow = rule.get("next", [])
+    if (theme.get(flag) != {"template": flag + ".png"} or click in theme or once in theme
+            or base.get("Roguelike@MissionFailedFlag", {}).get("next") != before
+            or rule.get("algorithm") != "JustReturn" or rule.get("action") != "ClickRect"
+            or rule.get("specificRect") != [261, 640, 31, 32] or rule.get("postDelay") != 1500
+            or not follow or follow[0] != before[1] or follow[-1] != before[-1]):
+        return False
+    # Only the first fallback click after MissionFailedFlag gets a longer delay.
+    # The original successor list checks the result before any further input.
+    write_json(Path(root) / "resource/tasks/defeat_wait.json", {
+        flag: {"next": ["BlackFlow@" + task for task in before[:-1]] + [once]},
+        once: {"baseTask": click, "postDelay": 8200},
+    })
+    return True
+
+
 def adjust_routing(maa, root):
     """Remove only the bonuses for an employment page that immediately exits."""
     resource = Path(maa) / "resource"

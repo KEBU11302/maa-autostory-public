@@ -602,6 +602,38 @@ class Decisions(unittest.TestCase):
             self.assertEqual(1, p["starts_count"])
             self.assertEqual(-1, p["difficulty"])
 
+    def test_only_first_post_defeat_fallback_waits_for_the_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "overlay"
+            tasks = root / "resource/tasks/Roguelike"
+            flag = "BlackFlow@Roguelike@MissionFailedFlag"
+            click = "Roguelike@ClickToStartPoint"
+            check = "Roguelike@MissionFailedFlag2"
+            origin = {flag: {"template": flag + ".png"}}
+            step = dict(algorithm="JustReturn", action="ClickRect", specificRect=[261, 640, 31, 32],
+                        postDelay=1500, next=[check, "Roguelike@StartExplore", click])
+            original = {click: step, "Roguelike@MissionFailedFlag": {
+                "next": ["Roguelike@Stages#next", check, click]}}
+            write_json(tasks / "base.json", original)
+            for theme in ({}, dict(origin, **{"BlackFlow@" + click: step}), {flag: {"next": []}}):
+                write_json(tasks / "BlackFlow.json", theme)
+                self.assertFalse(plans.pace_defeat(root, dest))
+            write_json(tasks / "BlackFlow.json", origin)
+            for change in (dict(postDelay=2000), dict(specificRect=[0, 0, 1, 1]), dict(next=[click])):
+                write_json(tasks / "base.json", {**original, click: dict(step, **change)})
+                self.assertFalse(plans.pace_defeat(root, dest))
+            self.assertFalse(dest.exists())
+            write_json(tasks / "base.json", original)
+            self.assertTrue(plans.pace_defeat(root, dest))
+            rules = read_json(dest / "resource/tasks/defeat_wait.json")
+            first, second, once = rules[flag]["next"]
+            self.assertEqual(["BlackFlow@Roguelike@Stages#next", "BlackFlow@" + check], [first, second])
+            self.assertEqual({flag, once}, set(rules))
+            self.assertEqual({"baseTask": "BlackFlow@" + click, "postDelay": 8200}, rules[once])
+            self.assertEqual(original, read_json(tasks / "base.json"))
+            self.assertEqual(origin, read_json(tasks / "BlackFlow.json"))
+
     def test_skip_only_immediate_exit_route_bonuses(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

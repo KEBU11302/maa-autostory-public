@@ -11,7 +11,7 @@ import uuid
 
 from . import workflow
 from . import blackflow_navigation as navigation
-from .blackflow_plans import adjust_routing, build_overlay, candidates, fingerprint
+from .blackflow_plans import adjust_routing, build_overlay, candidates, fingerprint, pace_defeat
 from .blackflow_stats import key, samples, select, summarize
 from .blackflow_recovery import TARGET, map_overlay, opening_overlay, retryable_map, retryable_opening
 from .common import (DATA, MAA, ROOT, DeviceLock, arm_stop_threshold, assert_gui_idle,
@@ -169,6 +169,8 @@ def run_one(folder, args):
     if not manifest:
         raise RuntimeError("未找到兼容地图，未开局")
     route = "standard"
+    if not resume and not args.native and pace_defeat(MAA, folder / "overlay"):
+        log("黑流树海 · 失败后首次翻页等待结算加载")
     if not resume and not args.native and adjust_routing(MAA, folder / "overlay"):
         route = "no_employ_bonus"
         log("黑流树海 · 应急助力只执行离开，本局取消该节点的额外优先级")
