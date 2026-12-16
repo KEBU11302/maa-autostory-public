@@ -185,6 +185,19 @@ class Decisions(unittest.TestCase):
         self.assertEqual("native", select(h, STAGE, "r1"))
         self.assertEqual("native", select(h * 2, STAGE, "r1"))
 
+    def test_changed_alternate_keeps_original_evidence_only(self):
+        row = completed()
+        b = row["battles"][0]
+        b.update(name="灌水贤者", costly=True)
+        old = dict(b, variant="ranged")
+        new = dict(old, alternate=plans.alternate(b["name"], "ranged"))
+        row["battles"] = [b, old, new]
+        self.assertEqual([b, new], list(samples([row], "p", 5)))
+        tiles = [[{"buildableType": 3, "tileKey": "tile_road"}] * 9 for _ in range(6)]
+        groups = set(plans.BLOCK + plans.RANGE + plans.SECOND + plans.HEAL)
+        alt = plans.plan(b["name"], "ranged", tiles, groups, new["alternate"])
+        self.assertEqual([[5, 3], [6, 4]], [c["location"] for c in alt["deploy_plan"][:2]])
+
     def test_no_investment_one_start(self):
         for opening in runner.OPENINGS:
             p = runner.parameters(opening)

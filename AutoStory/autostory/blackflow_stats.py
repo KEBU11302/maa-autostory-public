@@ -5,7 +5,7 @@ from collections import Counter
 import json
 import re
 
-from .blackflow_plans import VARIANTS
+from .blackflow_plans import VARIANTS, alternate
 
 RANK = re.compile(r"best deploy is\s+(.+?)\s+with rank\s+(\d+)\s*$")
 RECRUIT = re.compile(r"Choose oper:\s*(.+?)\s+\( elite ")
@@ -110,7 +110,8 @@ def samples(results, profile, difficulty):
             continue
         for b in result["battles"]:
             if (b["verified"] and b["outcome"] in ("win", "loss")
-                    and b["node"] == "battle_normal"):
+                    and b["node"] == "battle_normal"
+                    and b.get("alternate") == alternate(b["name"], b["variant"])):
                 yield b
 
 

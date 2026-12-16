@@ -34,13 +34,20 @@ RANGE = ["益达", "元素", "新能", "高台输出", "速狙", "其他高台"]
 SECOND = ["机械师", "奶盾", "重装", "地面远程", "地面阻挡", "其他地面"]
 HEAL = ["单奶", "群奶", "奶"]
 VARIANTS = ("guard", "ranged", "native")
+# The first defender can be the only blocker. Cover the lower road at x=6
+# within the carry's range, with the medic covering both ground positions.
+RANGED_ALTERNATIVES = {"灌水贤者": "64L 53L 72L 83L"}
 
 
-def plan(name, variant, tiles, groups):
+def alternate(name, variant):
+    return RANGED_ALTERNATIVES.get(name) if variant == "ranged" else None
+
+
+def plan(name, variant, tiles, groups, positions=None):
     if variant not in VARIANTS[:2]:
         raise ValueError(variant)
     commands = []
-    for token, roles, kind in zip(POSITIONS[name].split(), (BLOCK, RANGE, SECOND, HEAL),
+    for token, roles, kind in zip((positions or POSITIONS[name]).split(), (BLOCK, RANGE, SECOND, HEAL),
                                   (1, 2, 1, 2), strict=True):
         x, y = map(int, token[:2])
         if not (tiles[y][x]["buildableType"] & kind):
@@ -78,7 +85,12 @@ def candidates(maa):
         if any(layout != layouts[0] for layout in layouts):
             continue
         variants = {v: plan(name, v, layouts[0], groups) for v in VARIANTS[:2]}
-        yield name, fingerprint([layouts[0], variants]), variants
+        # Keep the base revision stable when only the alternate formation changes.
+        # The alternate itself is matched separately before reusing observations.
+        revision = fingerprint([layouts[0], variants])
+        if positions := alternate(name, "ranged"):
+            variants["ranged"] = plan(name, "ranged", layouts[0], groups, positions)
+        yield name, revision, variants
 
 
 def build_overlay(maa, root, choose):
@@ -95,7 +107,7 @@ def build_overlay(maa, root, choose):
         v = choose(name, revision)
         if v not in VARIANTS:
             raise ValueError(v)
-        manifest[name] = {"variant": v, "revision": revision}
+        manifest[name] = {"variant": v, "revision": revision, "alternate": alternate(name, v)}
         if v != "native":
             write_json(resource / "roguelike/BlackFlow/autopilot" / (name + ".json"), variants[v])
     return manifest
