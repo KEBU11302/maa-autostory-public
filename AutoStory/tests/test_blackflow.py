@@ -1,10 +1,16 @@
 """Offline checks. No task is sent to MaaCore or the emulator."""
 import json
+import os
 from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+
+if os.name == "nt":
+    # Keep the FILETIME type used by runtime_state's cached kernel32 declaration
+    # alive when the fake device modules are removed from sys.modules.
+    import ctypes.wintypes
 
 from autostory import blackflow as runner
 from autostory import blackflow_navigation as navigation
@@ -77,6 +83,24 @@ class Attribution(unittest.TestCase):
         flags = [extra("RoguelikeSettlement", game_pass=False), task("MissionFailedFlag2")]
         self.assertEqual("loss", replay(flags)["battles"][0]["outcome"])
 
+    def test_contradictory_flags_are_not_a_defeat_or_training_signal(self):
+        for names in (["MissionFailedFlag", "MissionCompletedFlag", "MissionFailedFlag2"],
+                      ["MissionFailedFlag", "MissionFailedFlag2", "MissionCompletedFlag"]):
+            r = replay([task(name) for name in names])
+            self.assertTrue(r["conflicting_flags"])
+            self.assertFalse(r["confirmed_defeat"])
+            self.assertEqual("unknown", r["battles"][0]["outcome"])
+            row = dict(completed(), conflicting_flags=True, entry_difficulty=5)
+            self.assertFalse(runner.can_repeat(row, returned=True))
+            self.assertEqual([], list(samples([row], "p", 5)))
+
+    def test_later_recruit_does_not_count_as_opener(self):
+        r = summarize([], ["Choose oper: 电弧 ( elite 1 level 80 )",
+                           record("BlackFlowRoutingDecision", floor=1),
+                           "Choose oper: 酒神 ( elite 1 level 80 )"], {})
+        self.assertEqual(["电弧"], r["opening_recruits"])
+        self.assertEqual(["电弧", "酒神"], r["recruits"])
+
     def test_voided_rank_bound_to_old_location(self):
         remove = "remove deploy failed oper (近卫, 月见夜) (2, 4)"
         commands = ["best deploy is 月见夜 with rank 4", "best deploy is 月见夜 with rank 18",
@@ -134,6 +158,93 @@ class Attribution(unittest.TestCase):
 
 
 class Navigation(unittest.TestCase):
+    def test_selected_role_requires_its_own_confirmation(self):
+        image = Mock(shape=(720, 1280))
+        vision = Mock()
+        title = dict(text="选择招募组合", score=.99, x=674, y=35, box=[605, 22, 740, 48])
+        card = dict(text="取长补短", score=.99, x=741, y=415)
+        prompt = dict(text="你确定要这么做？", score=.99, x=736, y=548)
+        vision.match.return_value = dict(x=738, y=571)
+        for texts in ([title, card], [card, prompt], [title, card, dict(prompt, x=432)],
+                      [title, card, card, prompt], [title, dict(card, text="稳扎稳打"), prompt]):
+            vision.texts.return_value = texts
+            self.assertIsNone(navigation.selected_roles(vision, image, "取长补短"))
+        vision.texts.return_value = [title, card, prompt]
+        self.assertEqual([615, 492, 252, 171], navigation.selected_roles(vision, image, "取长补短"))
+        vision.match.return_value = None
+        self.assertIsNone(navigation.selected_roles(vision, image, "取长补短"))
+
+    def test_recovery_requires_matching_worker_and_no_prior_recruitment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            events = folder / "events.ndjson"
+            events.write_text(json.dumps(task("StartExplore")), encoding="utf8")
+            path = folder / "maa/debug/asst.log"
+            path.parent.mkdir(parents=True)
+            path.write_text('append_callback | ConnectionInfo {"details":{"address":"local"}}\n'
+                            'append_callback | SubTaskError {"taskchain":"Roguelike",'
+                            '"pre_task":"BlackFlow@Roguelike@SquadConfirmRewardPopup"}\n', encoding="utf8")
+            row = dict(state="error", started=1, entry_difficulty=5, recruits=[], battles=[])
+            self.assertTrue(runner.retryable_opening(folder, row, "local"))
+            self.assertFalse(runner.retryable_opening(folder, row, "other"))
+            for change in (dict(state="stopped"), dict(started=2), dict(battles=[{}]),
+                           dict(entry_difficulty=2), dict(recruits=["酒神"]), dict(settlement={})):
+                self.assertFalse(runner.retryable_opening(folder, dict(row, **change), "local"))
+            with patch.object(runner.time, "time", return_value=events.stat().st_mtime + 1201):
+                self.assertFalse(runner.retryable_opening(folder, row, "local"))
+            write_json(folder / "resumed.json", row)
+            self.assertFalse(runner.retryable_opening(folder, row, "local"))
+
+    def test_resumed_core_cannot_tap_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            roi = [615, 492, 252, 171]
+            runner.opening_overlay(folder, roi)
+            rules = read_json(folder / "overlay/resource/tasks/roles_retry.json")
+            prefix = "BlackFlow@Roguelike@"
+            start = rules[prefix + "StartExplore"]
+            self.assertEqual("DoNothing", start["action"])
+            self.assertEqual([prefix + "RolesConfirm"], start["next"])
+            self.assertEqual(roi, rules[prefix + "RolesConfirm"]["roi"])
+            self.assertEqual(1, rules[prefix + "RolesConfirm"]["maxTimes"])
+
+    def test_map_resume_replaces_the_opening_route_and_preserves_stop_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            runner.opening_overlay(folder, [615, 492, 252, 171])
+            runner.map_overlay(folder)
+            rules = read_json(folder / "overlay/resource/tasks/roles_retry.json")
+            prefix = "BlackFlow@Roguelike@"
+            self.assertEqual([prefix + "NextLevel"], rules[prefix + "Begin"]["next"])
+            self.assertEqual("Stop", rules[prefix + "StartExplore"]["action"])
+            self.assertNotIn(prefix + "RolesConfirm", rules)
+
+    def test_map_resume_requires_fresh_planning_failure_and_protected_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "maa/debug/asst.log"
+            path.parent.mkdir(parents=True)
+            log = ['ConnectionInfo {"details":{"address":"emulator"}}',
+                   'SubTaskExtraInfo {"what":"BlackFlowRoutingDecision","details":{"floor":2}}',
+                   'SubTaskExtraInfo {"what":"BlackFlowStrategyResult","details":{"outcome":"planning_failed",'
+                   '"termination_reason":"no eligible safe candidate"}}',
+                   'SubTaskStart {"details":{"task":"ExitThenAbandon","action":"Stop"}}']
+            def write(lines):
+                path.write_text("".join("Assistant::append_callback | " + line + "\n" for line in lines),
+                                encoding="utf8")
+            row = dict(completed(), entry_difficulty=5, settlement=None)
+            for i in range(len(log)):
+                write(log[:i] + log[i+1:])
+                self.assertIsNone(runner.retryable_map(root, row, "emulator"))
+            write(log)
+            self.assertEqual(2, runner.retryable_map(root, row, "emulator"))
+            self.assertIsNone(runner.retryable_map(root, row, "other"))
+            for field in (dict(battles=[{"outcome":"loss"}]), dict(started=2), dict(settlement={"floor":3}),
+                          dict(state="stopped"), dict(state="running"), dict(entry_difficulty=2)):
+                self.assertIsNone(runner.retryable_map(root, dict(row, **field), "emulator"))
+            write_json(root / "map_resumed.json", row)
+            self.assertIsNone(runner.retryable_map(root, row, "emulator"))
+
     def test_rewards_require_badge_and_receipt(self):
         for sequence, count, result in (
                 (["portal"], 0, False),
@@ -230,6 +341,71 @@ class Navigation(unittest.TestCase):
 
 
 class Decisions(unittest.TestCase):
+    def test_resumed_worker_preserves_original_start_and_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / ("f" * 32)
+            params = runner.parameters("wine")
+            write_json(folder / "params.json", params)
+            write_json(folder / "entry.json", {"difficulty": 5, "route": "no_employ_bonus"})
+            write_json(folder / "manifest.json", MANIFEST)
+            (folder / "events.ndjson").write_text(json.dumps(task("StartExplore")) + "\n", encoding="utf8")
+            path = folder / "maa/debug/asst.log"
+            path.parent.mkdir(parents=True)
+            path.write_text('append_callback | ConnectionInfo {"details":{"address":"local"}}\n'
+                            'append_callback | SubTaskError {"taskchain":"Roguelike",'
+                            '"pre_task":"BlackFlow@Roguelike@SquadConfirmRewardPopup"}\n', encoding="utf8")
+            runner.process_run(folder, params, "test", "error", "2026-12-17T00:00:00")
+            d = Mock(serial="local")
+            core = Mock()
+            args = SimpleNamespace(serial="local", opening="wine", native=False, resume_opening=folder.name,
+                                   accepted=1, collect=False)
+            def play(name, params, timeout, event_hook, poll_hook):
+                event = task("StartExplore")
+                event["details"]["action"] = "DoNothing"
+                event_hook(event)
+                with path.open("a", encoding="utf8") as f:
+                    f.write("Choose oper: 酒神 ( elite 1 level 80 )\n")
+                event_hook(extra("RoguelikeSettlement", difficulty=5, floor=1, boss=0, game_pass=False))
+            core.run.side_effect = play
+            modules = {"autostory.device": SimpleNamespace(Device=lambda: d),
+                       "autostory.startup": SimpleNamespace(GAME="game", foreground=lambda d: "game")}
+            with patch.dict("sys.modules", modules), patch.multiple(
+                    navigation, reader=Mock(), selected_roles=Mock(return_value=[615, 492, 252, 171])), patch.multiple(
+                    runner, BASE=root, DATA=root, MAA=root, workflow=Mock(), check_stop=Mock(),
+                    assert_gui_idle=Mock(), require_deployment_task=Mock(), log=Mock(),
+                    Core=Mock(return_value=core), binary_version=Mock(return_value="test")):
+                runner.run_one(folder, args)
+                self.assertEqual(2, navigation.selected_roles.call_count)
+            row, = runner.results(root)
+            self.assertTrue(row["core_seen"] and row["resumed"])
+            self.assertEqual("no_employ_bonus", row["route"])
+            self.assertEqual(1, row["started"])
+            self.assertEqual("2026-12-17T00:00:00", row["started_at"])
+            self.assertTrue(read_json(folder / "next.json")["continue"])
+            self.assertEqual("error", read_json(folder / "resumed.json")["state"])
+
+    def test_batch_retries_same_opening_once_then_stops(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "BASE", Path(tmp)), \
+             patch("sys.argv", ["cmd", "--run", "--runs", "2", "--collect"]), \
+             patch.object(runner, "check_stop"), patch.object(runner, "arm_stop_threshold"), \
+             patch.object(runner.subprocess, "run") as call:
+            commands = []
+            def interrupt(cmd, **kwargs):
+                commands.append(cmd.copy())
+                token = cmd[cmd.index("--child") + 1]
+                write_json(Path(tmp) / token / "retry.json", {"serial": "local"})
+            call.side_effect = interrupt
+            runner.main()
+            self.assertEqual(2, len(commands))
+            initial, retry = commands
+            token = initial[initial.index("--child") + 1]
+            self.assertNotIn("--resume-opening", initial)
+            self.assertEqual(token, retry[retry.index("--resume-opening") + 1])
+            self.assertEqual(token, retry[retry.index("--child") + 1])
+            self.assertEqual("local", retry[retry.index("--serial") + 1])
+            self.assertIn("--collect", retry)
+
     def test_replay_one_worker_and_inspect_next_overlay(self):
         """Use real file I/O and callback handling; substitute both device entry points."""
         with tempfile.TemporaryDirectory() as tmp:

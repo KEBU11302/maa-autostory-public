@@ -33,6 +33,39 @@ def difficulty(vision, image):
     return None
 
 
+def selected_roles(vision, image, roles):
+    """Find the confirmation on the selected card, not an adjacent unselected role."""
+    if image.shape[:2] != (720, 1280):
+        return None
+    texts = vision.texts(image)
+    if blocked_overlay(texts) or not fixed_regions(texts, (("选择招募组合", (535, 5, 815, 78)),)):
+        return None
+    hits = [t for t in texts if t["text"].replace(" ", "") == roles and t["score"] >= .92
+            and 140 < t["x"] < 1140 and 375 < t["y"] < 455]
+    if len(hits) != 1:
+        return None
+    x = round(hits[0]["x"])
+    prompts = [t for t in texts if t["text"].strip("？? ") == "你确定要这么做"
+               and t["score"] >= .90 and abs(t["x"] - x) <= 26 and 517 < t["y"] < 564]
+    if len(prompts) != 1:
+        return None
+    roi = [x - 126, 492, 252, 171]
+    hit = vision.match(image, "BlackFlow@Roguelike@LastRewardConfirm", tuple(roi), .92)
+    if hit and abs(hit["x"] - x) <= 25 and 550 < hit["y"] < 610:
+        return roi
+    return None
+
+
+def idle_map(vision, image, title):
+    if (not title or image.shape[:2] != (720, 1280)
+            or not vision.match(image, "BlackFlow@Roguelike@MapZoomIn", (24, 468, 62, 153), .90)):
+        return False
+    texts = vision.texts(image)
+    return not blocked_overlay(texts) and bool(fixed_regions(texts, (
+        (title, (510, 0, 790, 55)), ("行动力", (1080, 54, 1240, 125)),
+        ("零件箱", (685, 624, 820, 703)), ("编队", (1040, 650, 1170, 719)))))
+
+
 def step(vision, image):
     if image.shape[:2] != (720, 1280):
         return None

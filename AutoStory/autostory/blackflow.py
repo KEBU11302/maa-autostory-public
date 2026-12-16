@@ -13,9 +13,10 @@ from . import workflow
 from . import blackflow_navigation as navigation
 from .blackflow_plans import adjust_routing, build_overlay, candidates, fingerprint
 from .blackflow_stats import key, samples, select, summarize
+from .blackflow_recovery import TARGET, map_overlay, opening_overlay, retryable_map, retryable_opening
 from .common import (DATA, MAA, ROOT, DeviceLock, arm_stop_threshold, assert_gui_idle,
                      check_stop, log, now, read_json, write_json)
-from .core import Core, require_deployment_task
+from .core import Core, CoreTaskError, require_deployment_task
 from .runtime_state import TaskLock, clear_claim, make_identity, task_running, write_claim
 
 BASE = DATA / "blackflow"
@@ -23,7 +24,6 @@ OPENINGS = {
     "wine": ("指挥分队", "取长补短", "酒神", True),
     "mechanic": ("特勤分队", "稳扎稳打", "机械师", False),
 }
-TARGET = 5
 
 
 def parameters(opening):
@@ -95,14 +95,15 @@ def process_run(folder, params, version, state, started_at, mode="adaptive"):
     entry = read_json(folder / "entry.json", {})
     summary.update(entry_difficulty=entry.get("difficulty"), route=entry.get("route", "standard"),
                    state=state, mode=mode, started_at=started_at, version=version, opener=opener,
-                   profile=profile_id(params, version), core_seen=opener in summary["recruits"][:3])
+                   profile=profile_id(params, version), core_seen=opener in summary["opening_recruits"],
+                   resumed=(folder / "resumed.json").is_file() or (folder / "map_resumed.json").is_file())
     write_json(folder / "result.json", summary)
     return summary
 
 
 def can_repeat(result, returned=False):
     if (result["state"] != "done" or result["started"] != 1 or not result["core_seen"]
-            or not result["aligned"] or result.get("entry_difficulty") != TARGET):
+            or not result["aligned"] or result.get("conflicting_flags") or result.get("entry_difficulty") != TARGET):
         return False
     s = result["settlement"]
     if s is None:
@@ -126,20 +127,49 @@ def run_one(folder, args):
     if foreground(d) != GAME:
         raise RuntimeError("游戏不在前台")
     params = parameters(args.opening)
-    write_json(folder / "params.json", params)
+    resume_map = getattr(args, "resume_map", None)
+    resume = getattr(args, "resume_opening", None) or resume_map
     # Use a hash of the running binary as the version boundary even for custom builds.
     version = binary_version()
     history = results(BASE)
+    mode = "native" if args.native else "adaptive"
+    if resume:
+        previous = read_json(folder / "result.json", {})
+        if (not history or history[-1] != previous or previous.get("version") != version
+                or previous.get("mode") != mode or read_json(folder / "params.json") != params):
+            raise RuntimeError("无法核对同一局的断点，保留现场")
+        history.pop()
+        vision = navigation.reader()
+        if resume_map:
+            floor = retryable_map(folder, previous, d.serial)
+            titles = read_json(MAA / "resource/tasks/Roguelike/BlackFlow.json")["BlackFlow@Roguelike@NextLevel"]["text"]
+            if not floor or not navigation.idle_map(vision, d.shot(), titles[floor - 1]) or foreground(d) != GAME:
+                raise RuntimeError("未确认规划中断时的楼层，保留现场")
+            map_overlay(folder)
+            write_json(folder / "map_resumed.json", previous)
+        else:
+            if not retryable_opening(folder, previous, d.serial):
+                raise RuntimeError("未确认招募中断，保留现场")
+            roi = navigation.selected_roles(vision, d.shot(), params["roles"])
+            if not roi or foreground(d) != GAME:
+                raise RuntimeError("招募组合或确认提示不匹配，保留现场")
+            opening_overlay(folder, roi)
+            write_json(folder / "resumed.json", previous)
+    else:
+        write_json(folder / "params.json", params)
     past = list(samples(history, profile_id(params, version), TARGET, include_rejections=True))
     def choose(name, revision):
         return "native" if args.native else select(past, name, revision)
 
-    manifest = build_overlay(MAA, folder / "overlay", choose)
-    write_json(folder / "manifest.json", manifest)
+    if resume:
+        manifest = read_json(folder / "manifest.json")
+    else:
+        manifest = build_overlay(MAA, folder / "overlay", choose)
+        write_json(folder / "manifest.json", manifest)
     if not manifest:
         raise RuntimeError("未找到兼容地图，未开局")
     route = "standard"
-    if not args.native and adjust_routing(MAA, folder / "overlay"):
+    if not resume and not args.native and adjust_routing(MAA, folder / "overlay"):
         route = "no_employ_bonus"
         log("黑流树海 · 应急助力只执行离开，本局取消该节点的额外优先级")
     ident = make_identity("roguelike", "BlackFlow")
@@ -148,7 +178,11 @@ def run_one(folder, args):
     core = None
     last, progress, repeats, starts = 0, time.monotonic(), 0, 0
     battle, fighting, captured = -1, False, 0
-    mode = "native" if args.native else "adaptive"
+    if resume:
+        starts = 1
+        ident["started"] = previous["started_at"]
+        battle = len(previous["battles"]) - 1
+        message = "黑流树海 · 重新规划当前楼层" if resume_map else "黑流树海 · 恢复已选招募组合"
     returned = False
     more = False
     def collect_rewards():
@@ -165,7 +199,7 @@ def run_one(folder, args):
         write_json(folder / "state.json", info)
         if state == "running":
             workflow.update("auto_jobs", message=message)
-            if updated or fighting:
+            if updated or fighting or (starts and battle == -1):
                 live = history + [process_run(folder, params, version, state, ident["started"], mode)]
                 updated = False
             publish(BASE, live, message, active=True, target=TARGET)
@@ -180,6 +214,9 @@ def run_one(folder, args):
         if k in ("Abandon", "AbandonConfirm", "ExitThenAbandon"):
             raise RuntimeError("检测到放弃探索，已保护存档并停止")
         if k == "StartExplore":
+            if resume and data.get("action") == "DoNothing":
+                log("黑流树海 · 已恢复开局招募状态")
+                return
             starts += 1
             if starts > 1:
                 raise RuntimeError("超过单局上限")
@@ -230,26 +267,44 @@ def run_one(folder, args):
     try:
         workflow.begin(ident["run_id"], "BlackFlow")
         status()
-        vision = navigation.reader()
-        entry = navigation.enter(d, vision, lambda im: portal(im, MAA),
-                                 lambda: foreground(d) == GAME, navigate=not args.serial)
-        if navigation.difficulty(vision, entry) != TARGET:
-            raise RuntimeError("未确认保密等级 5，未开始探索")
-        if args.collect:
-            collect_rewards()
+        if not resume:
+            vision = navigation.reader()
+            entry = navigation.enter(d, vision, lambda im: portal(im, MAA),
+                                     lambda: foreground(d) == GAME, navigate=not args.serial)
+            if navigation.difficulty(vision, entry) != TARGET:
+                raise RuntimeError("未确认保密等级 5，未开始探索")
+            if args.collect:
+                collect_rewards()
         check_stop()
         core = Core(d, overlay=folder / "overlay", user_dir=folder / "maa")
-        before = d.shot(folder / "before.png")
-        if (not portal(before, MAA) or navigation.difficulty(vision, before) != TARGET
-                or foreground(d) != GAME):
-            raise RuntimeError("开局前画面发生变化")
-        write_json(folder / "entry.json", {"difficulty": TARGET, "route": route})
+        if resume_map:
+            if (not navigation.idle_map(vision, d.shot(folder / "map.png"), titles[floor - 1])
+                    or foreground(d) != GAME):
+                raise RuntimeError("楼层已变化，停止恢复")
+            log(f"黑流树海 · 从第 {floor} 层地图重新规划")
+        elif resume:
+            second = navigation.selected_roles(vision, d.shot(folder / "roles.png"), params["roles"])
+            if second != roi or foreground(d) != GAME:
+                raise RuntimeError("招募组合已变化，停止恢复")
+            log("黑流树海 · 从同一局招募确认页继续 " + params["roles"])
+        else:
+            before = d.shot(folder / "before.png")
+            if (not portal(before, MAA) or navigation.difficulty(vision, before) != TARGET
+                    or foreground(d) != GAME):
+                raise RuntimeError("开局前画面发生变化")
+            write_json(folder / "entry.json", {"difficulty": TARGET, "route": route})
         check_stop()
         core.run("Roguelike", params, timeout=5400, event_hook=hook, poll_hook=poll)
         state, message = "done", "探索任务结束"
     except BaseException as exc:
         state = "stopped" if isinstance(exc, InterruptedError) else "error"
         message = str(exc)
+        if not resume and isinstance(exc, CoreTaskError):
+            preliminary = process_run(folder, params, version, state, ident["started"], mode)
+            if retryable_opening(folder, preliminary, d.serial):
+                write_json(folder / "retry.json", {"serial": d.serial})
+                message = "招募确认中断，核对当前组合后尝试恢复一次"
+                return
         raise
     finally:
         try:
@@ -258,23 +313,34 @@ def run_one(folder, args):
             result = process_run(folder, params, version, state, ident["started"], mode)
             if state == "done":
                 s = result["settlement"]
-                if can_repeat(result, returned=True) and s is None:
+                if result["confirmed_defeat"] and s is None:
                     message = "已确认失败，缺少完整结算，停止后续探索"
                     if foreground(d) == GAME:
                         after = d.shot(folder / "after.png")
                         returned = portal(after, MAA) and navigation.difficulty(vision, after) == TARGET
                         if returned:
                             message = "已确认失败并返回入口，结算缺失，本局不计入胜率"
+                            if not result["core_seen"]:
+                                message += "，未核实指定开局干员，停止连刷"
+                elif not s and not resume_map and retryable_map(folder, result, d.serial):
+                    message = "选路中断，已保护存档，将重新规划一次"
+                    write_json(folder / "retry_map.json", {"serial": d.serial})
                 elif not s or result["started"] != 1:
                     message = "未得到完整新局结算，停止后续探索"
                 elif s.get("difficulty") != TARGET:
                     message = "实际难度不符，本局不参与优化，停止后续探索"
                 elif s.get("game_pass"):
                     message = "结局通关，停止后续探索"
+                elif not result["core_seen"]:
+                    message = "已结算，未核实指定开局干员，停止后续探索"
+                elif result.get("conflicting_flags") or not result["aligned"]:
+                    message = "战斗记录不一致，停止后续探索"
                 else:
                     message = "本局已结算，未通关"
                 more = can_repeat(result, returned)
-                if args.collect and (more or (s or {}).get("game_pass") is True):
+                completed = (result["started"] == 1 and (returned or
+                             (s and s.get("difficulty") == TARGET and type(s.get("game_pass")) is bool)))
+                if args.collect and completed:
                     try:
                         if collect_rewards():
                             message += "，已领取等级奖励"
@@ -292,6 +358,8 @@ def run_one(folder, args):
                 workflow.end("finished" if state == "done" else state, message)
             finally:
                 clear_claim(DATA, ident["run_id"])
+    if state == "error":
+        raise RuntimeError(message)
     write_json(folder / "next.json", {"continue": more, "serial": d.serial})
 
 
@@ -305,7 +373,13 @@ def main():
     parser.add_argument("--accepted", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--serial", help=argparse.SUPPRESS)
     parser.add_argument("--child", help=argparse.SUPPRESS)
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--resume-opening", help=argparse.SUPPRESS)
+    recovery.add_argument("--resume-map", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    resuming = args.resume_opening or args.resume_map
+    if resuming and (not args.run or not re_full_id(resuming) or args.child and args.child != resuming):
+        parser.error("invalid opening")
     if args.collect and not args.run:
         from .device import Device
         from .startup import GAME, foreground
@@ -335,15 +409,17 @@ def main():
         arm_stop_threshold(args.accepted)
         with TaskLock(DATA / "alltasks.lock"), DeviceLock():
             folder = BASE / args.child
-            folder.mkdir(parents=True, exist_ok=False)
+            if not resuming:
+                folder.mkdir(parents=True, exist_ok=False)
             run_one(folder, args)
         return
     accepted = time.time_ns()
     arm_stop_threshold(accepted)
     serial = ""
-    for _ in range(args.runs):
+    for index in range(args.runs):
         check_stop()
-        token = uuid.uuid4().hex
+        resume = resuming if not index else None
+        token = resume or uuid.uuid4().hex
         # MaaCore configuration is process-global. A clean child is required for rollback.
         cmd = [sys.executable, "-u", "-m", "autostory.blackflow", "--run", "--child", token,
                "--accepted", str(accepted), "--opening", args.opening, "--serial", serial]
@@ -351,7 +427,16 @@ def main():
             cmd.append("--native")
         if args.collect:
             cmd.append("--collect")
-        subprocess.run(cmd, cwd=ROOT, check=True)
+        extra = ["--resume-map" if args.resume_map else "--resume-opening", token] if resume else []
+        subprocess.run(cmd + extra, cwd=ROOT, check=True)
+        if not resume and (retry := read_json(BASE / token / "retry.json")):
+            check_stop()
+            cmd[cmd.index("--serial") + 1] = retry["serial"]
+            subprocess.run(cmd + ["--resume-opening", token], cwd=ROOT, check=True)
+        if not (resume and args.resume_map) and (retry := read_json(BASE / token / "retry_map.json")):
+            check_stop()
+            cmd[cmd.index("--serial") + 1] = retry["serial"]
+            subprocess.run(cmd + ["--resume-map", token], cwd=ROOT, check=True)
         decision = read_json(BASE / token / "next.json", {})
         if not decision.get("continue"):
             break

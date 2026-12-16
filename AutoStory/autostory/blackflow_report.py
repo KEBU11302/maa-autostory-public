@@ -36,11 +36,12 @@ def publish(base, history, message, active=False, target=5):
     for row in history:
         s = row.get("settlement") or {}
         if (row["state"] == "done" and row["started"] == 1 and s.get("difficulty") == target
-                and row["core_seen"] and all(type(s.get(k)) is int for k in ("floor", "boss"))
+                and row["core_seen"] and not row.get("conflicting_flags")
+                and all(type(s.get(k)) is int for k in ("floor", "boss"))
                 and isinstance(s.get("game_pass"), bool)):
             groups[(row["profile"], row["opener"], row.get("mode", "adaptive"),
                     row.get("route", "standard"))].append(row)
-    overview, changes, recent = [], [], []
+    overview, changes, recent, attempts = [], [], [], []
     for (profile, opener, mode, route), runs in groups.items():
         name = {"adaptive": "自动选策", "native": "原版对照", "reference": "历史原版"}[mode]
         if route == "no_employ_bonus":
@@ -60,6 +61,29 @@ def publish(base, history, message, active=False, target=5):
                             "、".join(sorted({LABELS[b["variant"]] for b in past if b.get("blocked")})) or "—",
                             LABELS[select(past, name, rev)], rev[:6]])
     for row in history[-12:][::-1]:
+        if row["started"] == 1 and row.get("mode") != "reference":
+            settlement = row.get("settlement") or {}
+            flags = []
+            if row.get("resumed"):
+                flags.append("已续接")
+            if row["state"] == "running":
+                flags.append("进行中")
+            elif row["state"] != "done":
+                flags.append("中断")
+            elif row.get("conflicting_flags"):
+                flags.append("胜负标志冲突")
+            elif not settlement:
+                flags.append("已确认失败，缺少结算" if row.get("confirmed_defeat") else "缺少结算")
+            elif type(settlement.get("game_pass")) is bool:
+                flags.append("通关" if settlement["game_pass"] else "未通关")
+            else:
+                flags.append("结算不完整")
+            if not row.get("core_seen") and (row["battles"] or row["state"] != "running"):
+                flags.append("未核实指定干员")
+            opening = row.get("opening_recruits", row.get("recruits", [])[:3])
+            known = [b["outcome"] for b in row["battles"] if b["outcome"] in ("win", "loss")]
+            attempts.append([row["started_at"][5:19].replace("T", " "), row["opener"],
+                             "、".join(opening) or "—", f'{known.count("win")} / {len(known)}', " · ".join(flags)])
         for b in reversed(row["battles"]):
             commands = " → ".join(x[0] + ("（已撤销）" if i in b.get("voided", []) else "")
                                   for i, x in enumerate(b.get("commands", [])[:6]))
@@ -73,7 +97,7 @@ def publish(base, history, message, active=False, target=5):
                            commands or ("通用部署" if b.get("generic") else "无指令证据")])
     write_json(base / "progress.json", dict(updated=stamp, active=active, message=message,
                                             overview=overview, decisions=changes, recent=recent,
-                                            incomplete=incomplete))
+                                            incomplete=incomplete, attempts=attempts))
     refresh = '<meta http-equiv="refresh" content="8">' if active else ""
     doc = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">{refresh}
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>黑流树海 · 自动优化</title>
@@ -85,6 +109,8 @@ td,th{{border-bottom:1px solid #2e4a51;text-align:left;padding:10px 14px;white-s
 tr:last-child td{{border:0}}p{{font-size:13px}}td:last-child{{white-space:normal;min-width:100px}}</style>
 <small>集成战略　 /　 {stamp[:19].replace('T',' ')}　 /　 {'运行中' if active else '已停止刷新'}</small>
 <h1>沉沦者的黑流树海</h1><b>{escape(message)}</b>
+<h2>最近探索</h2>
+{table(["开始时间","指定干员","开局招募记录","单关通过 / 已知","状态"], attempts[:5])}
 <h2>保密等级 {target} · 完整新局</h2>
 {table(["方案","配置","结算局数","单关通过 / 已知","平均通过层数","击败首领的局数","通关局数"], overview)}
 <p>另有 {incomplete} 局缺少完整结算，未计入上表。每局路线和招募可能不同，少量样本不足以证明胜率变化。</p>

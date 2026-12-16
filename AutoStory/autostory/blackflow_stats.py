@@ -17,6 +17,7 @@ def trace(lines, locations=None):
     """Read a single worker's own log. A cost wait is not a deployment."""
     records, recruits = [], []
     current = None
+    opening = None
     for line in lines:
         if "Choose oper:" in line and (m := RECRUIT.search(line)):
             recruits.append(m[1])
@@ -29,6 +30,8 @@ def trace(lines, locations=None):
             if event.get("taskchain") != "Roguelike":
                 continue
             kind = event.get("what")
+            if opening is None and kind in ("BlackFlowRoutingDecision", "StageInfo", "StageInfoError"):
+                opening = recruits[:3]
             if kind == "StageInfo":
                 current = dict(name=event["details"]["name"], commands=[], voided=[], waits=0, generic=0)
                 records.append(current)
@@ -53,7 +56,7 @@ def trace(lines, locations=None):
                         if i not in current["voided"]:
                             current["voided"].append(i)
                         break
-    return records, recruits
+    return records, recruits, recruits[:3] if opening is None else opening
 
 
 def key(event):
@@ -73,11 +76,13 @@ def summarize(events, lines, manifest, locations=None):
     current = None
     node = {}
     awaiting_confirmation = confirmed = False
+    flagged = None
     for event in events:
         kind = key(event)
         data = event.get("details") or {}
         if kind in ("StartExplore", "BlackFlowRoutingDecision", "StageInfo", "StageInfoError"):
             awaiting_confirmation = confirmed = False
+            flagged = None
         if kind == "StartExplore":
             started += 1
             current, node = None, {}
@@ -97,14 +102,18 @@ def summarize(events, lines, manifest, locations=None):
         elif kind in END_FLAGS and current and current["ended"]:
             current.update(outcome=END_FLAGS[kind], evidence=kind)
             awaiting_confirmation = kind == "MissionFailedFlag"
+            flagged = current
             current = None
+        elif kind in END_FLAGS and flagged and END_FLAGS[kind] != flagged["outcome"]:
+            flagged.update(outcome="unknown", evidence="conflicting_flags")
+            awaiting_confirmation = confirmed = False
         elif kind == "MissionFailedFlag2" and awaiting_confirmation:
             confirmed = True
         elif kind == "RoguelikeSettlement":
             settlements.append(data)
             # In some defeats MissionFailedFlag2 arrives just after settlement.
             # Settlement alone is not proof that the last combat was lost.
-    records, recruits = trace(lines, locations)
+    records, recruits, opening = trace(lines, locations)
     aligned = [r["name"] for r in records] == [b["name"] for b in battles]
     for i, battle in enumerate(battles):
         if aligned:
@@ -116,7 +125,8 @@ def summarize(events, lines, manifest, locations=None):
             hit = (aligned and v in VARIANTS[:2] and bool(battle["commands"])
                    and not battle["voided"])
         battle["verified"] = hit
-    return dict(started=started, battles=battles, recruits=recruits, aligned=aligned,
+    return dict(started=started, battles=battles, recruits=recruits, opening_recruits=opening, aligned=aligned,
+                conflicting_flags=any(b.get("evidence") == "conflicting_flags" for b in battles),
                 settlement=settlements[0] if len(settlements) == 1 else None,
                 confirmed_defeat=confirmed and not settlements and started == 1 and aligned)
 
@@ -126,7 +136,7 @@ def samples(results, profile, difficulty, *, include_rejections=False):
         s = result.get("settlement") or {}
         if (result.get("mode") == "reference" or result.get("profile") != profile or result.get("started") != 1
                 or result.get("state") != "done" or not result.get("core_seen")
-                or not result.get("aligned")):
+                or not result.get("aligned") or result.get("conflicting_flags")):
             continue
         complete = s.get("difficulty") == difficulty and type(s.get("game_pass")) is bool
         failed = (not s and result.get("confirmed_defeat")
