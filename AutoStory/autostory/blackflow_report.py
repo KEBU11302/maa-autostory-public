@@ -38,10 +38,13 @@ def publish(base, history, message, active=False, target=5):
         if (row["state"] == "done" and row["started"] == 1 and s.get("difficulty") == target
                 and row["core_seen"] and all(type(s.get(k)) is int for k in ("floor", "boss"))
                 and isinstance(s.get("game_pass"), bool)):
-            groups[(row["profile"], row["opener"], row.get("mode", "adaptive"))].append(row)
+            groups[(row["profile"], row["opener"], row.get("mode", "adaptive"),
+                    row.get("route", "standard"))].append(row)
     overview, changes, recent = [], [], []
-    for (profile, opener, mode), runs in groups.items():
+    for (profile, opener, mode, route), runs in groups.items():
         name = {"adaptive": "自动选策", "native": "原版对照", "reference": "历史原版"}[mode]
+        if route == "no_employ_bonus":
+            name += " · 应急助力不加分"
         overview.append([opener + " · " + name, profile[:6], *totals(runs)])
     incomplete = sum(r["state"] == "done" and r["started"] == 1 and not r.get("settlement")
                      for r in history)

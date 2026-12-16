@@ -355,6 +355,44 @@ class Decisions(unittest.TestCase):
             self.assertEqual(1, p["starts_count"])
             self.assertEqual(-1, p["difficulty"])
 
+    def test_skip_only_immediate_exit_route_bonuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            resource = root / "resource"
+            path = resource / "roguelike/BlackFlow/strategy.json"
+            tasks = resource / "tasks/Roguelike/BlackFlow.json"
+            page = "BlackFlow@Roguelike@Page-Employ"
+            leave = "BlackFlow@Roguelike@EmployLeave"
+            write_json(path.parent / "node_execution.json",
+                       {"routes": [dict(task=page, node_types=["employ"])]})
+            keep = dict(id="combat", kind="preferred", selector=dict(node_types=["battle_normal"]))
+            bonuses = [dict(id="ending1_" + x, kind="preferred", selector=dict(node_types=["employ"]))
+                       for x in ("floor2_employ", "late_employ")]
+            source = dict(schema_version=15, profiles=[dict(id="ending1")],
+                          modules=[dict(id="ending_development", milestones=[keep, *bonuses])])
+            write_json(path, source)
+            dest = root / "overlay"
+            for flow in ([leave, "hire"], ["hire"]):
+                write_json(tasks, {page: dict(algorithm="JustReturn", next=flow)})
+                self.assertFalse(plans.adjust_routing(root, dest))
+            write_json(tasks, {page: dict(algorithm="JustReturn", next=[leave])})
+            self.assertTrue(plans.adjust_routing(root, dest))
+            self.assertEqual(source, read_json(path))
+            expected = dict(source, modules=[dict(id="ending_development", milestones=[keep])])
+            self.assertEqual(expected, read_json(dest / path.relative_to(root)))
+            for change in (dict(schema_version=16), dict(modules=[])):
+                write_json(path, dict(source, **change))
+                self.assertFalse(plans.adjust_routing(root, root / "other"))
+            self.assertFalse((root / "other").exists())
+
+    def test_route_results_are_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            publish(path, [completed(), dict(completed(), route="no_employ_bonus")], "结束")
+            groups = read_json(path / "progress.json")["overview"]
+            self.assertEqual([1, 1], [g[2] for g in groups])
+            self.assertIn("应急助力不加分", groups[1][0])
+
     def test_map_guard_and_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

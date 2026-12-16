@@ -11,7 +11,7 @@ import uuid
 
 from . import workflow
 from . import blackflow_navigation as navigation
-from .blackflow_plans import build_overlay, candidates, fingerprint
+from .blackflow_plans import adjust_routing, build_overlay, candidates, fingerprint
 from .blackflow_stats import key, samples, select, summarize
 from .common import (DATA, MAA, ROOT, DeviceLock, arm_stop_threshold, assert_gui_idle,
                      check_stop, log, now, read_json, write_json)
@@ -92,7 +92,8 @@ def process_run(folder, params, version, state, started_at, mode="adaptive"):
         except Exception as error:
             # Optional HUD analysis must never discard the callback/settlement evidence.
             summary["hp_error"] = str(error)
-    summary.update(entry_difficulty=read_json(folder / "entry.json", {}).get("difficulty"),
+    entry = read_json(folder / "entry.json", {})
+    summary.update(entry_difficulty=entry.get("difficulty"), route=entry.get("route", "standard"),
                    state=state, mode=mode, started_at=started_at, version=version, opener=opener,
                    profile=profile_id(params, version), core_seen=opener in summary["recruits"][:3])
     write_json(folder / "result.json", summary)
@@ -137,6 +138,10 @@ def run_one(folder, args):
     write_json(folder / "manifest.json", manifest)
     if not manifest:
         raise RuntimeError("未找到兼容地图，未开局")
+    route = "standard"
+    if not args.native and adjust_routing(MAA, folder / "overlay"):
+        route = "no_employ_bonus"
+        log("黑流树海 · 应急助力只执行离开，本局取消该节点的额外优先级")
     ident = make_identity("roguelike", "BlackFlow")
     ident["accepted_ns"] = args.accepted
     state, message = "running", "黑流树海 · 准备探索"
@@ -238,7 +243,7 @@ def run_one(folder, args):
         if (not portal(before, MAA) or navigation.difficulty(vision, before) != TARGET
                 or foreground(d) != GAME):
             raise RuntimeError("开局前画面发生变化")
-        write_json(folder / "entry.json", {"difficulty": TARGET})
+        write_json(folder / "entry.json", {"difficulty": TARGET, "route": route})
         check_stop()
         core.run("Roguelike", params, timeout=5400, event_hook=hook, poll_hook=poll)
         state, message = "done", "探索任务结束"

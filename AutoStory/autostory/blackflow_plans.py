@@ -39,6 +39,8 @@ RANGED_ALTERNATIVES = {
     "灌水贤者": "64L 53L 72L 83L",
     # The four fallback tiles observed after the central formation was invalidated.
     "猎犬病原": "43R 14R 54R 12R",
+    # Move the first blocker from the exit to the path below the ranged carry.
+    "辟路行进": "63R 51D 44R 54U",
 }
 
 
@@ -94,6 +96,37 @@ def candidates(maa):
         if positions := alternate(name, "ranged"):
             variants["ranged"] = plan(name, "ranged", layouts[0], groups, positions)
         yield name, revision, variants
+
+
+def adjust_routing(maa, root):
+    """Remove only the bonuses for an employment page that immediately exits."""
+    resource = Path(maa) / "resource"
+    theme = resource / "roguelike/BlackFlow"
+    tasks = read_json(resource / "tasks/Roguelike/BlackFlow.json", {})
+    prefix = "BlackFlow@Roguelike@"
+    if tasks.get(prefix + "Page-Employ") != {"algorithm": "JustReturn", "next": [prefix + "EmployLeave"]}:
+        return False
+    routes = read_json(theme / "node_execution.json", {}).get("routes", [])
+    handlers = [r.get("task") for r in routes if "employ" in r.get("node_types", [])]
+    if handlers != [prefix + "Page-Employ"]:
+        return False
+    strategy = read_json(theme / "strategy.json", {})
+    if strategy.get("schema_version") != 15:
+        return False
+    targets = {"ending1_floor2_employ", "ending1_late_employ"}
+    for module in strategy.get("modules", []):
+        if module.get("id") != "ending_development":
+            continue
+        milestones = module.get("milestones", [])
+        affected = [m for m in milestones if m.get("id") in targets]
+        if ({m["id"] for m in affected} != targets or
+                any(m.get("kind") != "preferred" or m.get("selector") != {"node_types": ["employ"]}
+                    for m in affected)):
+            return False
+        module["milestones"] = [m for m in milestones if m["id"] not in targets]
+        write_json(Path(root) / "resource/roguelike/BlackFlow/strategy.json", strategy)
+        return True
+    return False
 
 
 def build_overlay(maa, root, choose):
