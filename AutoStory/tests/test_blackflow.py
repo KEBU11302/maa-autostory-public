@@ -147,6 +147,41 @@ class Attribution(unittest.TestCase):
             self.assertEqual(["—", "—", "—"], data["decisions"][0][2:5])
             self.assertIn("已撤销", data["recent"][0][-1])
 
+    def test_unscored_final_defeat_rotates_only_eligible_plans(self):
+        result = replay([task("MissionFailedFlag"), task("MissionFailedFlag2")])
+        row = dict(completed(), **result, entry_difficulty=5)
+        b = row["battles"][-1]
+        b.update(costly=True)
+
+        def probes():
+            return list(samples([row], "p", 5, include_rejections=True))
+
+        self.assertEqual([], list(samples([row], "p", 5)))
+        self.assertTrue(probes()[0]["rotate"])
+        self.assertEqual("ranged", select(probes(), STAGE, "r1"))
+        self.assertEqual("guard", select(probes(), STAGE, "other"))
+        with tempfile.TemporaryDirectory() as tmp:
+            publish(Path(tmp), [row], "结束")
+            report = read_json(Path(tmp) / "progress.json")
+            self.assertEqual([], report["overview"])
+            self.assertEqual(["—", "—", "—", 0, "—"], report["decisions"][0][2:7])
+            self.assertIn("高台先手", report["decisions"][0][7])
+        for key, invalid in (("verified", False), ("outcome", "win"), ("node", "hide_battle"),
+                             ("ended", False), ("evidence", "MissionFailedFlag2")):
+            row["battles"] = [dict(b, **{key: invalid})]
+            self.assertEqual([], probes())
+        row["battles"] = [b, dict(b, outcome="unknown")]
+        self.assertEqual([], probes())
+        blocks = [dict(b, variant=v, blocked=True, voided=[0]) for v in ("guard", "ranged")]
+        row["battles"] = [dict(b, variant="ranged")]
+        self.assertEqual("native", select(probes(), STAGE, "r1"))
+        row["battles"] = [dict(b, variant="native")]
+        self.assertEqual("guard", select(probes(), STAGE, "r1"))
+        self.assertEqual("ranged", select(blocks[:1] + probes(), STAGE, "r1"))
+        self.assertEqual("native", select(blocks + probes(), STAGE, "r1"))
+        prior = history("guard", ["loss"] * 2) + history("ranged", ["loss"] * 2)
+        self.assertEqual("native", select(prior + probes(), STAGE, "r1"))
+
     def test_incomplete_loss_requires_two_ordered_flags(self):
         for flags in ([], [task("MissionFailedFlag")], [task("MissionFailedFlag2")],
                       [task("MissionFailedFlag2"), task("MissionFailedFlag")],
@@ -502,6 +537,29 @@ class Decisions(unittest.TestCase):
         groups = set(plans.BLOCK + plans.RANGE + plans.SECOND + plans.HEAL)
         alt = plans.plan(b["name"], "ranged", tiles, groups, new["alternate"])
         self.assertEqual([[5, 3], [6, 4]], [c["location"] for c in alt["deploy_plan"][:2]])
+
+    def test_multi_lane_carry_and_medic_reach_the_blockers(self):
+        tiles = [[dict(buildableType=3, tileKey="tile_road") for _ in range(7)] for _ in range(7)]
+        for y in (3, 5):
+            tiles[y][0]["tileKey"] = "tile_end"
+        groups = set(plans.BLOCK + plans.RANGE + plans.SECOND + plans.HEAL)
+        # Elite 1 ranges of 酒神 and 清流 in the local battle data.
+        wine = {(x, y) for x in range(-1, 3) for y in range(-1, 2)}
+        stream = {(x, y) for x in range(4) for y in range(-2, 3) if x != 3 or abs(y) < 2}
+
+        def reach(step, offsets):
+            a, b = step["location"]
+            dx, dy = {"up": (0, -1), "right": (1, 0), "left": (-1, 0)}[step["direction"]]
+            return {(a + dx*x - dy*y, b + dy*x + dx*y) for x, y in offsets}
+
+        for name, variant in (("生存习性", "guard"), ("生存习性", "ranged"), ("趁火打劫", "ranged")):
+            order = plans.plan(name, variant, tiles, groups, plans.alternate(name, variant))["deploy_plan"]
+            carry = next(s for s in order if s["groups"] == plans.RANGE)
+            heal = next(s for s in order if s["groups"] == plans.HEAL)
+            guards = {tuple(s["location"]) for s in order if s["groups"] in (plans.BLOCK, plans.SECOND)}
+            self.assertTrue(guards <= reach(carry, wine))
+            self.assertTrue(guards | {tuple(carry["location"])} <= reach(heal, stream))
+            self.assertEqual({3, 5} if name == "生存习性" else {1, 4}, {y for x, y in guards})
 
     def test_rescued_win_schedules_a_different_formation_without_adding_a_win(self):
         row = completed()

@@ -6,7 +6,7 @@ from html import escape
 import os
 from statistics import mean
 
-from .blackflow_stats import samples, select
+from .blackflow_stats import samples, scored, select
 from .common import now, read_json, write_json
 
 LABELS = {"guard": "地面先手", "ranged": "高台先手", "native": "原版", "uncovered": "未覆盖",
@@ -54,12 +54,15 @@ def publish(base, history, message, active=False, target=5):
         for name, rev in sorted({(b["name"], b["revision"]) for b in history_slice}):
             past = [b for b in history_slice if b["name"] == name and b["revision"] == rev]
             def score(v):
-                items = [b for b in past if b["variant"] == v and not b.get("voided")]
+                items = [b for b in past if b["variant"] == v and scored(b)]
                 return f'{sum(b["outcome"] == "win" for b in items)} / {len(items)}' if items else "—"
+            suggestion = select(past, name, rev)
+            rotating = past[-1].get("rotate") and suggestion != past[-1]["variant"]
             changes.append([opener, name, score("guard"), score("ranged"), score("native"),
-                            sum(bool(b.get("costly")) for b in past if not b.get("voided")),
+                            sum(bool(b.get("costly")) for b in past if scored(b)),
                             "、".join(sorted({LABELS[b["variant"]] for b in past if b.get("blocked")})) or "—",
-                            LABELS[select(past, name, rev)], rev[:6]])
+                            LABELS[suggestion] + ("（缺结算轮换）" if rotating else ""),
+                            rev[:6]])
     for row in history[-12:][::-1]:
         if row["started"] == 1 and row.get("mode") != "reference":
             settlement = row.get("settlement") or {}
@@ -116,7 +119,7 @@ tr:last-child td{{border:0}}p{{font-size:13px}}td:last-child{{white-space:normal
 <p>另有 {incomplete} 局缺少完整结算，未计入上表。每局路线和招募可能不同，少量样本不足以证明胜率变化。</p>
 <h2>单图优化 · 通过次数 / 已验证次数</h2>
 {table(["开局","地图","地面先手","高台先手","原版","高损耗","异常停用","下次建议","策略版本"], changes)}
-<p>单图只统计已结算且能核对部署的普通作战。撤销落点后失败会停用对应方案。多次撤销后过关会优先试可用的不同站位。</p>
+<p>单图只统计已结算且能核对部署的普通作战。撤销落点后失败会停用对应方案。两次失败标志确认末关失守但缺少结算时，若部署可核对，下次试用其他可用方案，不计入胜率。</p>
 <h2>最近战斗</h2>
 {table(["进入时间","层","地图","节点","计划","单关结果","观测生命值","部署指令（前六次）"], recent[:30])}
 <p>来自本机 MaaCore 事件和日志。部署指令表示核心已尝试操作，单关结果按游戏结算标记确认。</p></html>"""

@@ -156,6 +156,16 @@ def samples(results, profile, difficulty, *, include_rejections=False):
                     yield dict(b, retest=True)
             elif complete and b["verified"] and b["outcome"] in ("win", "loss"):
                 yield b
+            elif (include_rejections and failed and b is result["battles"][-1]
+                  and b["verified"] and b["outcome"] == "loss" and b.get("ended")
+                  and b.get("evidence") == "MissionFailedFlag"):
+                # Two defeat flags, but no score page. Rotate the next attempt
+                # without adding a scored loss or permanently blocking a plan.
+                yield dict(b, rotate=True)
+
+
+def scored(battle):
+    return not battle.get("voided") and not battle.get("rotate")
 
 
 def select(history, name, revision):
@@ -165,12 +175,20 @@ def select(history, name, revision):
     choices = [v for v in VARIANTS if v == "native" or v not in blocked]
     if matched and matched[-1].get("retest") and "ranged" in choices:
         return "ranged"
-    past = [b for b in matched if b["variant"] in choices and not b.get("voided")]
+    past = [b for b in matched if b["variant"] in choices and scored(b)]
     counts = Counter(b["variant"] for b in past)
     wins = Counter()
     for battle in past:
         if battle["outcome"] == "win":
             wins[battle["variant"]] += .25 if battle.get("costly") else 1
+    # Back off after both custom orders fail twice with no wins.
+    if all(counts[v] >= 2 and not wins[v] for v in VARIANTS[:2]):
+        return "native"
+    if matched and matched[-1].get("rotate") and len(choices) > 1:
+        last_variant = matched[-1]["variant"]
+        start = VARIANTS.index(last_variant) + 1
+        order = VARIANTS[start:] + VARIANTS[:start]
+        return next(v for v in order if v in choices and v != last_variant)
     if not past:
         return choices[0]
     last = past[-1]
@@ -178,9 +196,6 @@ def select(history, name, revision):
         for v in choices:
             if not counts[v]:
                 return v
-    # Back off after both custom orders fail twice with no wins.
-    if all(counts[v] >= 2 and not wins[v] for v in VARIANTS[:2]):
-        return "native"
     if len(past) % 8 == 0:
         return min(choices, key=counts.__getitem__)
     return max(choices, key=lambda v: (wins[v] + 1) / (counts[v] + 2))

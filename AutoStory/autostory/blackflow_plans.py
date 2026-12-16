@@ -21,7 +21,9 @@ POSITIONS = {
     "枝头陷阱": "62L 61L 72L 63U",
     "木本玉米": "52L 62L 54D 63L",
     "预算否决": "74L 63D 75U 85L",
-    "生存习性": "34R 23R 25R 14R",
+    # The first wave uses the top lane. Keep the carry between both blockers
+    # so its three-row range also reaches the bottom exit.
+    "生存习性": "43R 34R 45R 14R",
     "辟路行进": "41D 51D 52L 61L",
     "趁火打劫": "24R 33U 11R 15U",
     "焦土之家": "51D 42R 61D 62L",
@@ -41,6 +43,11 @@ RANGED_ALTERNATIVES = {
     "猎犬病原": "43R 14R 54R 12R",
     # Move the first blocker from the exit to the path below the ranged carry.
     "辟路行进": "63R 51D 44R 54U",
+    # Both lanes intersect the upward-facing carry's range. A left-facing
+    # wide-range medic on the next tile can reach both defenders.
+    "趁火打劫": "34R 33U 21R 43L",
+    # Intercept nearer to the spawns, leaving the centre clear for healing.
+    "生存习性": "53R 44R 55R 34R",
 }
 
 
