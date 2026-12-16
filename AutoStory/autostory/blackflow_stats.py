@@ -8,11 +8,12 @@ import re
 from .blackflow_plans import VARIANTS, alternate
 
 RANK = re.compile(r"best deploy is\s+(.+?)\s+with rank\s+(\d+)\s*$")
+REMOVED = re.compile(r"remove deploy failed oper\s+\([^,]+,\s*([^)]+)\)\s+\((\d+),\s*(\d+)\)")
 RECRUIT = re.compile(r"Choose oper:\s*(.+?)\s+\( elite ")
 END_FLAGS = {"MissionCompletedFlag": "win", "MissionFailedFlag": "loss", "MissionFailedFlag2": "loss"}
 
 
-def trace(lines):
+def trace(lines, locations=None):
     """Read a single worker's own log. A cost wait is not a deployment."""
     records, recruits = [], []
     current = None
@@ -29,7 +30,7 @@ def trace(lines):
                 continue
             kind = event.get("what")
             if kind == "StageInfo":
-                current = dict(name=event["details"]["name"], commands=[], waits=0, generic=0)
+                current = dict(name=event["details"]["name"], commands=[], voided=[], waits=0, generic=0)
                 records.append(current)
             elif kind in ("RoguelikeCombatEnd", "StageInfoError", "RoguelikeSettlement"):
                 current = None
@@ -41,6 +42,17 @@ def trace(lines):
                     current["commands"].append([match[1], int(match[2])])
             elif "best oper is" in line:
                 current["generic"] += 1
+            elif "remove deploy failed oper" in line and (match := REMOVED.search(line)):
+                # This log names the old tile. A new order for the same operator
+                # may already have been issued on a different tile.
+                slots = (locations or {}).get(current["name"], [])
+                tile = [int(match[2]), int(match[3])]
+                for i in reversed(range(len(current["commands"]))):
+                    name, rank = current["commands"][i]
+                    if name == match[1].strip() and 1 <= rank <= len(slots) and slots[rank-1] == tile:
+                        if i not in current["voided"]:
+                            current["voided"].append(i)
+                        break
     return records, recruits
 
 
@@ -54,15 +66,18 @@ def key(event):
     return ""
 
 
-def summarize(events, lines, manifest):
+def summarize(events, lines, manifest, locations=None):
     """One fresh run per process. Missing or ambiguous evidence never trains."""
     battles, settlements = [], []
     started = 0
     current = None
     node = {}
+    awaiting_confirmation = confirmed = False
     for event in events:
         kind = key(event)
         data = event.get("details") or {}
+        if kind in ("StartExplore", "BlackFlowRoutingDecision", "StageInfo", "StageInfoError"):
+            awaiting_confirmation = confirmed = False
         if kind == "StartExplore":
             started += 1
             current, node = None, {}
@@ -81,12 +96,15 @@ def summarize(events, lines, manifest):
             current["ended"] = True
         elif kind in END_FLAGS and current and current["ended"]:
             current.update(outcome=END_FLAGS[kind], evidence=kind)
+            awaiting_confirmation = kind == "MissionFailedFlag"
             current = None
+        elif kind == "MissionFailedFlag2" and awaiting_confirmation:
+            confirmed = True
         elif kind == "RoguelikeSettlement":
             settlements.append(data)
             # In some defeats MissionFailedFlag2 arrives just after settlement.
             # Settlement alone is not proof that the last combat was lost.
-    records, recruits = trace(lines)
+    records, recruits = trace(lines, locations)
     aligned = [r["name"] for r in records] == [b["name"] for b in battles]
     for i, battle in enumerate(battles):
         if aligned:
@@ -95,44 +113,64 @@ def summarize(events, lines, manifest):
         if v == "native":
             hit = aligned and not battle["commands"] and bool(battle["generic"])
         else:
-            hit = aligned and v in VARIANTS[:2] and bool(battle["commands"])
+            hit = (aligned and v in VARIANTS[:2] and bool(battle["commands"])
+                   and not battle["voided"])
         battle["verified"] = hit
     return dict(started=started, battles=battles, recruits=recruits, aligned=aligned,
-                settlement=settlements[0] if len(settlements) == 1 else None)
+                settlement=settlements[0] if len(settlements) == 1 else None,
+                confirmed_defeat=confirmed and not settlements and started == 1 and aligned)
 
 
-def samples(results, profile, difficulty):
+def samples(results, profile, difficulty, *, include_rejections=False):
     for result in results:
         s = result.get("settlement") or {}
         if (result.get("mode") == "reference" or result.get("profile") != profile or result.get("started") != 1
-                or result.get("state") != "done" or s.get("difficulty") != difficulty
-                or type(s.get("game_pass")) is not bool or not result.get("core_seen")):
+                or result.get("state") != "done" or not result.get("core_seen")
+                or not result.get("aligned")):
             continue
+        complete = s.get("difficulty") == difficulty and type(s.get("game_pass")) is bool
+        failed = (not s and result.get("confirmed_defeat")
+                  and result.get("entry_difficulty") == difficulty)
         for b in result["battles"]:
-            if (b["verified"] and b["outcome"] in ("win", "loss")
-                    and b["node"] == "battle_normal"
-                    and b.get("alternate") == alternate(b["name"], b["variant"])):
+            if (b["node"] != "battle_normal" or b["variant"] not in VARIANTS
+                    or b.get("alternate") != alternate(b["name"], b["variant"])):
+                continue
+            if b.get("voided"):
+                if (include_rejections and (complete or failed) and b["outcome"] == "loss"
+                        and b["variant"] != "native"):
+                    yield dict(b, blocked=True)
+                elif (include_rejections and (complete or failed) and b["outcome"] == "win"
+                      and b["variant"] == "guard" and alternate(b["name"], "ranged")
+                      and len(set(b["voided"])) >= 2):
+                    # A successful rescue does not establish that the formation worked.
+                    yield dict(b, retest=True)
+            elif complete and b["verified"] and b["outcome"] in ("win", "loss"):
                 yield b
 
 
 def select(history, name, revision):
     """Try an alternative after failure, then compare smoothed rates and periodically retest."""
-    past = [b for b in history if b["name"] == name and b["revision"] == revision]
+    matched = [b for b in history if b["name"] == name and b["revision"] == revision]
+    blocked = {b["variant"] for b in matched if b.get("blocked")}
+    choices = [v for v in VARIANTS if v == "native" or v not in blocked]
+    if matched and matched[-1].get("retest") and "ranged" in choices:
+        return "ranged"
+    past = [b for b in matched if b["variant"] in choices and not b.get("voided")]
     counts = Counter(b["variant"] for b in past)
     wins = Counter()
     for battle in past:
         if battle["outcome"] == "win":
             wins[battle["variant"]] += .25 if battle.get("costly") else 1
     if not past:
-        return "guard"
+        return choices[0]
     last = past[-1]
     if last["outcome"] == "loss" or last.get("costly") or len(past) % 5 == 0:
-        for v in VARIANTS:
+        for v in choices:
             if not counts[v]:
                 return v
     # Back off after both custom orders fail twice with no wins.
     if all(counts[v] >= 2 and not wins[v] for v in VARIANTS[:2]):
         return "native"
     if len(past) % 8 == 0:
-        return min(VARIANTS, key=counts.__getitem__)
-    return max(VARIANTS, key=lambda v: (wins[v] + 1) / (counts[v] + 2))
+        return min(choices, key=counts.__getitem__)
+    return max(choices, key=lambda v: (wins[v] + 1) / (counts[v] + 2))

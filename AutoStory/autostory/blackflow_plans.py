@@ -34,9 +34,12 @@ RANGE = ["益达", "元素", "新能", "高台输出", "速狙", "其他高台"]
 SECOND = ["机械师", "奶盾", "重装", "地面远程", "地面阻挡", "其他地面"]
 HEAL = ["单奶", "群奶", "奶"]
 VARIANTS = ("guard", "ranged", "native")
-# The first defender can be the only blocker. Cover the lower road at x=6
-# within the carry's range, with the medic covering both ground positions.
-RANGED_ALTERNATIVES = {"灌水贤者": "64L 53L 72L 83L"}
+RANGED_ALTERNATIVES = {
+    # Cover the lower road at x=6 within the carry's range.
+    "灌水贤者": "64L 53L 72L 83L",
+    # The four fallback tiles observed after the central formation was invalidated.
+    "猎犬病原": "43R 14R 54R 12R",
+}
 
 
 def alternate(name, variant):

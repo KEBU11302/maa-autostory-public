@@ -10,6 +10,7 @@ import time
 import uuid
 
 from . import workflow
+from . import blackflow_navigation as navigation
 from .blackflow_plans import build_overlay, candidates, fingerprint
 from .blackflow_stats import key, samples, select, summarize
 from .common import (DATA, MAA, ROOT, DeviceLock, arm_stop_threshold, assert_gui_idle,
@@ -66,6 +67,12 @@ def binary_version():
 
 def process_run(folder, params, version, state, started_at, mode="adaptive"):
     manifest = read_json(folder / "manifest.json", {})
+    locations = {}
+    for path in (folder / "overlay/resource/roguelike/BlackFlow/autopilot").glob("*.json"):
+        plan = read_json(path)
+        if plan and plan.get("stage_name") == path.stem and path.stem in manifest:
+            locations[path.stem] = [step["location"] for step in plan["deploy_plan"]
+                                    for _ in step["groups"]]
     path = folder / "events.ndjson"
     events = []
     if path.exists():
@@ -74,7 +81,7 @@ def process_run(folder, params, version, state, started_at, mode="adaptive"):
     debug = folder / "maa/debug/asst.log"
     if debug.is_file():
         with debug.open(encoding="utf8", errors="replace") as f:
-            summary = summarize(events, f, manifest)
+            summary = summarize(events, f, manifest, locations)
     else:
         summary = summarize(events, (), manifest)
     opener = params["core_char_list"][0]["name"]
@@ -85,10 +92,21 @@ def process_run(folder, params, version, state, started_at, mode="adaptive"):
         except Exception as error:
             # Optional HUD analysis must never discard the callback/settlement evidence.
             summary["hp_error"] = str(error)
-    summary.update(state=state, mode=mode, started_at=started_at, version=version, opener=opener,
+    summary.update(entry_difficulty=read_json(folder / "entry.json", {}).get("difficulty"),
+                   state=state, mode=mode, started_at=started_at, version=version, opener=opener,
                    profile=profile_id(params, version), core_seen=opener in summary["recruits"][:3])
     write_json(folder / "result.json", summary)
     return summary
+
+
+def can_repeat(result, returned=False):
+    if (result["state"] != "done" or result["started"] != 1 or not result["core_seen"]
+            or not result["aligned"] or result.get("entry_difficulty") != TARGET):
+        return False
+    s = result["settlement"]
+    if s is None:
+        return returned and bool(result.get("confirmed_defeat"))
+    return s.get("difficulty") == TARGET and s.get("game_pass") is False
 
 
 def run_one(folder, args):
@@ -104,14 +122,14 @@ def run_one(folder, args):
     d = Device()
     if args.serial and d.serial != args.serial:
         raise RuntimeError("模拟器发生变化，停止后续探索")
-    if foreground(d) != GAME or not portal(d.shot(folder / "before.png"), MAA):
-        raise RuntimeError("未确认黑流树海的开始探索按钮，保留当前画面")
+    if foreground(d) != GAME:
+        raise RuntimeError("游戏不在前台")
     params = parameters(args.opening)
     write_json(folder / "params.json", params)
     # Use a hash of the running binary as the version boundary even for custom builds.
     version = binary_version()
     history = results(BASE)
-    past = list(samples(history, profile_id(params, version), TARGET))
+    past = list(samples(history, profile_id(params, version), TARGET, include_rejections=True))
     def choose(name, revision):
         return "native" if args.native else select(past, name, revision)
 
@@ -126,6 +144,11 @@ def run_one(folder, args):
     last, progress, repeats, starts = 0, time.monotonic(), 0, 0
     battle, fighting, captured = -1, False, 0
     mode = "native" if args.native else "adaptive"
+    returned = False
+    more = False
+    def collect_rewards():
+        return navigation.collect(d, vision, lambda im: portal(im, MAA), lambda: foreground(d) == GAME)
+
     updated = True
     live = history
     def status():
@@ -137,7 +160,7 @@ def run_one(folder, args):
         write_json(folder / "state.json", info)
         if state == "running":
             workflow.update("auto_jobs", message=message)
-            if updated:
+            if updated or fighting:
                 live = history + [process_run(folder, params, version, state, ident["started"], mode)]
                 updated = False
             publish(BASE, live, message, active=True, target=TARGET)
@@ -202,9 +225,21 @@ def run_one(folder, args):
     try:
         workflow.begin(ident["run_id"], "BlackFlow")
         status()
+        vision = navigation.reader()
+        entry = navigation.enter(d, vision, lambda im: portal(im, MAA),
+                                 lambda: foreground(d) == GAME, navigate=not args.serial)
+        if navigation.difficulty(vision, entry) != TARGET:
+            raise RuntimeError("未确认保密等级 5，未开始探索")
+        if args.collect:
+            collect_rewards()
+        check_stop()
         core = Core(d, overlay=folder / "overlay", user_dir=folder / "maa")
-        if foreground(d) != GAME or not portal(d.shot(), MAA):
+        before = d.shot(folder / "before.png")
+        if (not portal(before, MAA) or navigation.difficulty(vision, before) != TARGET
+                or foreground(d) != GAME):
             raise RuntimeError("开局前画面发生变化")
+        write_json(folder / "entry.json", {"difficulty": TARGET})
+        check_stop()
         core.run("Roguelike", params, timeout=5400, event_hook=hook, poll_hook=poll)
         state, message = "done", "探索任务结束"
     except BaseException as exc:
@@ -218,7 +253,14 @@ def run_one(folder, args):
             result = process_run(folder, params, version, state, ident["started"], mode)
             if state == "done":
                 s = result["settlement"]
-                if not s or result["started"] != 1:
+                if can_repeat(result, returned=True) and s is None:
+                    message = "已确认失败，缺少完整结算，停止后续探索"
+                    if foreground(d) == GAME:
+                        after = d.shot(folder / "after.png")
+                        returned = portal(after, MAA) and navigation.difficulty(vision, after) == TARGET
+                        if returned:
+                            message = "已确认失败并返回入口，结算缺失，本局不计入胜率"
+                elif not s or result["started"] != 1:
                     message = "未得到完整新局结算，停止后续探索"
                 elif s.get("difficulty") != TARGET:
                     message = "实际难度不符，本局不参与优化，停止后续探索"
@@ -226,6 +268,17 @@ def run_one(folder, args):
                     message = "结局通关，停止后续探索"
                 else:
                     message = "本局已结算，未通关"
+                more = can_repeat(result, returned)
+                if args.collect and (more or (s or {}).get("game_pass") is True):
+                    try:
+                        if collect_rewards():
+                            message += "，已领取等级奖励"
+                    except Exception as error:
+                        # Preserve the completed battle results, but never start
+                        # another exploration from an uncertain reward screen.
+                        more = False
+                        state = "stopped" if isinstance(error, InterruptedError) else "error"
+                        message += f"，领取已停止（{error}）"
             status()
             publish(BASE, history + [result], message, target=TARGET)
             log(message)
@@ -234,15 +287,13 @@ def run_one(folder, args):
                 workflow.end("finished" if state == "done" else state, message)
             finally:
                 clear_claim(DATA, ident["run_id"])
-    s = result["settlement"] or {}
-    more = (result["started"] == 1 and s.get("difficulty") == TARGET and
-            s.get("game_pass") is False and result["core_seen"] and result["aligned"])
     write_json(folder / "next.json", {"continue": more, "serial": d.serial})
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", action="store_true", help="仅从黑流树海开始探索页运行")
+    parser.add_argument("--run", action="store_true", help="从首页、终端、主题选择或黑流树海入口运行")
+    parser.add_argument("--collect", action="store_true", help="检查黑流树海等级奖励，单独使用时仅从主题入口领取")
     parser.add_argument("--runs", type=int, choices=(1, 2, 3), default=1)
     parser.add_argument("--opening", choices=OPENINGS, default="wine")
     parser.add_argument("--native", action="store_true", help="对照组，仅使用原版部署")
@@ -250,6 +301,21 @@ def main():
     parser.add_argument("--serial", help=argparse.SUPPRESS)
     parser.add_argument("--child", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.collect and not args.run:
+        from .device import Device
+        from .startup import GAME, foreground
+        arm_stop_threshold(time.time_ns())
+        with TaskLock(DATA / "alltasks.lock"), DeviceLock():
+            check_stop()
+            assert_gui_idle()
+            if task_running(DATA):
+                raise RuntimeError("已有任务运行")
+            d = Device()
+            if foreground(d) != GAME or not portal(d.shot(), MAA):
+                raise RuntimeError("未确认黑流树海开始探索页，未领取")
+            if not navigation.collect(d, navigation.reader(), lambda im: portal(im, MAA), lambda: foreground(d) == GAME):
+                log("黑流树海 · 未发现可领取等级奖励")
+        return
     if not args.run:
         from .blackflow_report import publish
         history = results(BASE)
@@ -278,6 +344,8 @@ def main():
                "--accepted", str(accepted), "--opening", args.opening, "--serial", serial]
         if args.native:
             cmd.append("--native")
+        if args.collect:
+            cmd.append("--collect")
         subprocess.run(cmd, cwd=ROOT, check=True)
         decision = read_json(BASE / token / "next.json", {})
         if not decision.get("continue"):

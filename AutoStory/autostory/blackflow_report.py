@@ -43,27 +43,34 @@ def publish(base, history, message, active=False, target=5):
     for (profile, opener, mode), runs in groups.items():
         name = {"adaptive": "自动选策", "native": "原版对照", "reference": "历史原版"}[mode]
         overview.append([opener + " · " + name, profile[:6], *totals(runs)])
-    for profile, opener in sorted({(p, o) for p, o, _ in groups}):
-        history_slice = list(samples(history, profile, target))
+    incomplete = sum(r["state"] == "done" and r["started"] == 1 and not r.get("settlement")
+                     for r in history)
+    for profile, opener in sorted({(r["profile"], r["opener"]) for r in history}):
+        history_slice = list(samples(history, profile, target, include_rejections=True))
         for name, rev in sorted({(b["name"], b["revision"]) for b in history_slice}):
             past = [b for b in history_slice if b["name"] == name and b["revision"] == rev]
             def score(v):
-                items = [b for b in past if b["variant"] == v]
+                items = [b for b in past if b["variant"] == v and not b.get("voided")]
                 return f'{sum(b["outcome"] == "win" for b in items)} / {len(items)}' if items else "—"
             changes.append([opener, name, score("guard"), score("ranged"), score("native"),
-                            sum(bool(b.get("costly")) for b in past),
+                            sum(bool(b.get("costly")) for b in past if not b.get("voided")),
+                            "、".join(sorted({LABELS[b["variant"]] for b in past if b.get("blocked")})) or "—",
                             LABELS[select(past, name, rev)], rev[:6]])
     for row in history[-12:][::-1]:
         for b in reversed(row["battles"]):
-            commands = " → ".join(x[0] for x in b.get("commands", [])[:6])
+            commands = " → ".join(x[0] + ("（已撤销）" if i in b.get("voided", []) else "")
+                                  for i, x in enumerate(b.get("commands", [])[:6]))
             hp = f'{b["hp_start"]} → {b["hp_last"]}' if "hp_drop" in b else "—"
+            if hp != "—" and b["outcome"] == "loss":
+                hp += "（仅采样）"
             kind = {"battle_normal": "普通", "battle_elite": "紧急", "hide_battle": "隐藏"}.get(b["node"], "其他")
             recent.append([(b["at"] or "")[5:19].replace("T", " "), b["floor"] or "—", b["name"],
                            kind, LABELS[b["variant"]], LABELS[b["outcome"]],
                            hp + (" 高损耗" if b.get("costly") else ""),
                            commands or ("通用部署" if b.get("generic") else "无指令证据")])
     write_json(base / "progress.json", dict(updated=stamp, active=active, message=message,
-                                            overview=overview, decisions=changes, recent=recent))
+                                            overview=overview, decisions=changes, recent=recent,
+                                            incomplete=incomplete))
     refresh = '<meta http-equiv="refresh" content="8">' if active else ""
     doc = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">{refresh}
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>黑流树海 · 自动优化</title>
@@ -77,10 +84,10 @@ tr:last-child td{{border:0}}p{{font-size:13px}}td:last-child{{white-space:normal
 <h1>沉沦者的黑流树海</h1><b>{escape(message)}</b>
 <h2>保密等级 {target} · 完整新局</h2>
 {table(["方案","配置","结算局数","单关通过 / 已知","平均通过层数","击败首领的局数","通关局数"], overview)}
-<p>按开局和核心版本分组。每局路线和招募可能不同，少量样本不足以证明胜率变化。</p>
+<p>另有 {incomplete} 局缺少完整结算，未计入上表。每局路线和招募可能不同，少量样本不足以证明胜率变化。</p>
 <h2>单图优化 · 通过次数 / 已验证次数</h2>
-{table(["开局","地图","地面先手","高台先手","原版","高损耗","下次建议","策略版本"], changes)}
-<p>只统计已结算且能核对部署的普通作战。未覆盖、紧急作战、等待费用、缺少结果均不参与选策。</p>
+{table(["开局","地图","地面先手","高台先手","原版","高损耗","异常停用","下次建议","策略版本"], changes)}
+<p>单图只统计已结算且能核对部署的普通作战。撤销落点后失败会停用对应方案。多次撤销后过关会优先试可用的不同站位。</p>
 <h2>最近战斗</h2>
 {table(["进入时间","层","地图","节点","计划","单关结果","观测生命值","部署指令（前六次）"], recent[:30])}
 <p>来自本机 MaaCore 事件和日志。部署指令表示核心已尝试操作，单关结果按游戏结算标记确认。</p></html>"""

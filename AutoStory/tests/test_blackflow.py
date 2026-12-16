@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from autostory import blackflow as runner
+from autostory import blackflow_navigation as navigation
 from autostory import blackflow_plans as plans
 from autostory.blackflow_hp import assess
 from autostory.blackflow_report import publish
@@ -33,7 +34,7 @@ def history(variant, outcomes):
     return [dict(name=STAGE, revision="r1", variant=variant, outcome=o) for o in outcomes]
 
 
-def replay(flags, commands=None, manifest=MANIFEST):
+def replay(flags, commands=None, manifest=MANIFEST, locations=None):
     events = [task("StartExplore"), extra("BlackFlowRoutingDecision", floor=1, node_type="battle_normal"),
               extra("StageInfo", name=STAGE), extra("RoguelikeCombatEnd"), *flags]
     if commands is None:
@@ -41,7 +42,7 @@ def replay(flags, commands=None, manifest=MANIFEST):
                     "best deploy is 酒神 with rank 10\n"]
     lines = ["Choose oper: 酒神 ( elite 1 level 80 )", record("StageInfo", name=STAGE), *commands,
              record("RoguelikeCombatEnd"), "best deploy is 机械师 with rank 3"]
-    return summarize(events, lines, manifest)
+    return summarize(events, lines, manifest, locations)
 
 
 def completed():
@@ -75,6 +76,133 @@ class Attribution(unittest.TestCase):
     def test_delayed_failure(self):
         flags = [extra("RoguelikeSettlement", game_pass=False), task("MissionFailedFlag2")]
         self.assertEqual("loss", replay(flags)["battles"][0]["outcome"])
+
+    def test_voided_rank_bound_to_old_location(self):
+        remove = "remove deploy failed oper (近卫, 月见夜) (2, 4)"
+        commands = ["best deploy is 月见夜 with rank 4", "best deploy is 月见夜 with rank 18",
+                    remove, remove, "best deploy is 月见夜 with rank 4"]
+        locations = {STAGE: [[2, 4]] * 8 + [[3, 3]] * 6 + [[1, 1]] * 6}
+        r = replay([task("MissionFailedFlag"), task("MissionFailedFlag2")],
+                   commands, locations=locations)
+        b = r["battles"][0]
+        self.assertEqual([0], b["voided"])
+        self.assertFalse(b["verified"])
+        self.assertTrue(r["confirmed_defeat"])
+        for invalid in [remove.replace("月见夜", "砾"), remove.replace("2, 4", "3, 2")]:
+            b = replay([], commands[:2] + [invalid], locations=locations)["battles"][0]
+            self.assertEqual([], b["voided"])
+            self.assertTrue(b["verified"])
+
+    def test_missing_settlement_does_not_train_or_restart_without_proof(self):
+        row = dict(completed(), settlement=None, entry_difficulty=5, confirmed_defeat=True)
+        b = row["battles"][0]
+        b.update(variant="ranged", outcome="loss", voided=[0], verified=False)
+        self.assertFalse(runner.can_repeat(row))
+        self.assertTrue(runner.can_repeat(row, returned=True))
+        self.assertEqual([], list(samples([row], "p", 5)))
+        def decisions(r):
+            return list(samples([r], "p", 5, include_rejections=True))
+        blocked = decisions(row)
+        self.assertTrue(blocked[0]["blocked"])
+        costly = dict(b, variant="guard", voided=[], outcome="win", costly=True, verified=True)
+        self.assertEqual("native", select([costly] + blocked, STAGE, "r1"))
+        self.assertEqual("guard", select(blocked, STAGE, "r2"))
+        for change in (dict(confirmed_defeat=False), dict(entry_difficulty=None),
+                       dict(entry_difficulty=4), dict(started=2), dict(state="error"),
+                       dict(core_seen=False), dict(aligned=False),
+                       dict(settlement={"difficulty": 2, "game_pass": False})):
+            other = dict(row, **change)
+            self.assertFalse(runner.can_repeat(other, returned=True))
+            self.assertEqual([], decisions(other))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            publish(path, [row], "失败")
+            data = read_json(path / "progress.json")
+            self.assertEqual([], data["overview"])
+            self.assertEqual(1, data["incomplete"])
+            self.assertEqual(["—", "—", "—"], data["decisions"][0][2:5])
+            self.assertIn("已撤销", data["recent"][0][-1])
+
+    def test_incomplete_loss_requires_two_ordered_flags(self):
+        for flags in ([], [task("MissionFailedFlag")], [task("MissionFailedFlag2")],
+                      [task("MissionFailedFlag2"), task("MissionFailedFlag")],
+                      [task("MissionFailedFlag"), extra("StageInfoError"), task("MissionFailedFlag2")],
+                      [task("MissionFailedFlag"), extra("BlackFlowRoutingDecision"), task("MissionFailedFlag2")],
+                      [task("MissionFailedFlag"), task("MissionFailedFlag2"),
+                       extra("RoguelikeSettlement", game_pass=False)]):
+            self.assertFalse(replay(flags)["confirmed_defeat"])
+
+
+class Navigation(unittest.TestCase):
+    def test_rewards_require_badge_and_receipt(self):
+        for sequence, count, result in (
+                (["portal"], 0, False),
+                (["unrelated"], 0, False),
+                (["badge", "badge", "unrelated"], 1, None),
+                (["badge", "badge", "claim", "claim", "unrelated"], 2, None),
+                (["badge", "badge", "claim", "claim", "received", "track", "portal"], 4, True)):
+            device = Mock()
+            device.shot.side_effect = sequence
+            with patch.multiple(navigation, check_stop=Mock(), log=Mock(),
+                                reward_badge=lambda x: x == "badge", reward_page=lambda v, x: x):
+                def action():
+                    return navigation.collect(device, None, lambda x: x in ("portal", "badge"), lambda: True)
+                if result is None:
+                    with self.assertRaises(RuntimeError):
+                        action()
+                else:
+                    self.assertEqual(result, action())
+            self.assertEqual(count, device.tap.call_count)
+
+    def test_difficulty_requires_two_matching_numbers_and_label(self):
+        def item(text, x, score=.99):
+            return dict(text=text, x=x, y=150, box=[x-20, 125, x+20, 184], score=score)
+        pair = [item("5", 155), item("保密等级", 475)]
+        for primary, single, expected in (
+                (pair, [item("5", 60)], 5),
+                (pair, [item("6", 60)], None),
+                (pair, [item("5", 60, .75)], None),
+                (pair[:1], [item("5", 60)], None),
+                (pair, [], None)):
+            vision = Mock()
+            vision.texts.side_effect = [primary, single]
+            with patch.dict("sys.modules", {"cv2": Mock()}):
+                frame = Mock(shape=(720, 1280))
+                frame.__getitem__ = Mock()
+                self.assertEqual(expected, navigation.difficulty(vision, frame))
+
+    def test_theme_name_must_be_on_the_left(self):
+        def label(text, x, y):
+            return dict(text=text, x=x, y=y, box=[x-20, y-15, x+20, y+15], score=.98)
+        anchors = [label("集成战略", 220, 500), label("查看全部主题", 530, 500),
+                   label("长期探索", 820, 670)]
+        image = Mock(shape=(720, 1280))
+        vision = Mock()
+        with patch.object(navigation, "navigation_regions", return_value=(None, ())):
+            for title, x in (("其他主题", 205), ("沉沦者的黑流树海", 811)):
+                vision.texts.return_value = anchors + [label(title, x, 242)]
+                self.assertIsNone(navigation.step(vision, image))
+            vision.texts.return_value = anchors + [label("沉沦者的黑流树海", 205, 242)]
+            self.assertEqual((3, 205, 242), navigation.step(vision, image))
+
+    def test_three_stable_pages(self):
+        device = Mock()
+        device.shot.side_effect = [1, 1, 2, 2, 3, 3, 4]
+        with patch.multiple(navigation, check_stop=Mock(), log=Mock(),
+                            step=Mock(side_effect=lambda v, page: (page, page*10, 1))):
+            self.assertEqual(4, navigation.enter(device, None, lambda x: x == 4, lambda: True))
+        self.assertEqual([(10, 1), (20, 1), (30, 1)], [c.args[:2] for c in device.tap.call_args_list])
+
+    def test_do_not_tap_unknown_or_changed_page(self):
+        for sequence, navigate, foreground in (([None], True, True),
+                                               ([(1, 1, 2), (2, 3, 4)], True, True),
+                                               ([], False, True), ([], True, False)):
+            device = Mock()
+            with patch.multiple(navigation, check_stop=Mock(), step=Mock(side_effect=sequence)):
+                with self.assertRaises(RuntimeError):
+                    navigation.enter(device, None, lambda im: False, lambda: foreground,
+                                     navigate=navigate)
+            device.tap.assert_not_called()
 
     def test_waits_and_generic_do_not_prove_rank(self):
         for commands in ([], ["best oper is 酒神 with cost being 16"],
@@ -112,7 +240,7 @@ class Decisions(unittest.TestCase):
             write_json(theme / "recruitment.json", {"priority": [{"name": g} for g in groups]})
             tiles = [[{"buildableType": 3, "tileKey": "tile_road"}] * 4 for _ in range(4)]
             write_json(root / "resource/Arknights-Tile-Pos/ro6_n_a.json", dict(name=STAGE, tiles=tiles))
-            args = SimpleNamespace(accepted=1, serial=None, native=False, opening="wine")
+            args = SimpleNamespace(accepted=1, serial=None, native=False, opening="wine", collect=False)
             fake = Mock(serial="emulator")
             core = Mock()
             def play(task_name, params, timeout, event_hook, poll_hook):
@@ -134,6 +262,7 @@ class Decisions(unittest.TestCase):
             modules = {"autostory.device": SimpleNamespace(Device=lambda: fake),
                        "autostory.startup": SimpleNamespace(GAME="game", foreground=lambda d: "game")}
             with patch.dict("sys.modules", modules), patch.multiple(
+                    navigation, reader=Mock(), difficulty=Mock(return_value=5), check_stop=Mock()), patch.multiple(
                     runner, BASE=root, DATA=root, MAA=root, workflow=Mock(), check_stop=Mock(),
                     assert_gui_idle=Mock(), require_deployment_task=Mock(), log=Mock(),
                     Core=Mock(return_value=core), portal=Mock(return_value=True),
@@ -197,6 +326,27 @@ class Decisions(unittest.TestCase):
         groups = set(plans.BLOCK + plans.RANGE + plans.SECOND + plans.HEAL)
         alt = plans.plan(b["name"], "ranged", tiles, groups, new["alternate"])
         self.assertEqual([[5, 3], [6, 4]], [c["location"] for c in alt["deploy_plan"][:2]])
+
+    def test_rescued_win_schedules_a_different_formation_without_adding_a_win(self):
+        row = completed()
+        original = row["battles"][0]
+        original["name"] = "猎犬病原"
+        rescued = dict(original, verified=False, commands=[["机械师", 3], ["酒神", 10]], voided=[0, 1])
+        row["battles"] = [original, rescued]
+        self.assertEqual([original], list(samples([row], "p", 5)))
+        history = list(samples([row], "p", 5, include_rejections=True))
+        self.assertTrue(history[-1]["retest"])
+        name = original["name"]
+        self.assertEqual("ranged", select(history, name, "r1"))
+        alt = plans.alternate(name, "ranged")
+        self.assertEqual("43R 14R 54R 12R", alt)
+        failed_alt = dict(rescued, outcome="loss", variant="ranged", alternate=alt)
+        row["battles"] = [original, failed_alt, rescued]
+        history = list(samples([row], "p", 5, include_rejections=True))
+        self.assertEqual("guard", select(history, name, "r1"))
+        # The periodic comparison still runs, but cannot choose the blocked formation.
+        self.assertEqual("native", select(history * 8, name, "r1"))
+        self.assertEqual("guard", select(history, name, "r2"))
 
     def test_no_investment_one_start(self):
         for opening in runner.OPENINGS:
