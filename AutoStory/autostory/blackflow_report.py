@@ -8,7 +8,7 @@ import os
 import re
 from statistics import mean
 
-from .blackflow_stats import samples, scored, select
+from .blackflow_stats import focus_decision, samples, scored, select
 from .common import now, read_json, write_json
 
 LABELS = {"guard": "地面先手", "ranged": "高台先手", "native": "原版", "uncovered": "未覆盖",
@@ -47,22 +47,26 @@ def publish(base, history, message, active=False, target=5):
                     row.get("route", "standard"))].append(row)
     overview, changes, recent, attempts = [], [], [], []
     for (profile, opener, mode, route), runs in groups.items():
-        name = {"adaptive": "自动选策", "native": "原版对照", "reference": "历史原版"}[mode]
+        name = {"adaptive": "自动选策", "native": "原版对照", "reference": "历史原版",
+                "focused": "自适应连刷"}[mode]
         if route == "no_employ_bonus":
             name += " · 应急助力不加分"
         overview.append([opener + " · " + name, profile[:6], *totals(runs)])
     incomplete = sum(r["state"] == "done" and r["started"] == 1 and not r.get("settlement")
                      for r in history)
     for profile, opener in sorted({(r["profile"], r["opener"]) for r in history}):
-        history_slice = list(samples(history, profile, target, include_rejections=True))
+        focused = any(r["profile"] == profile and r.get("mode") == "focused" for r in history)
+        history_slice = list(samples(history, profile, target, include_rejections=True, focused=focused))
         for name, rev in sorted({(b["name"], b["revision"]) for b in history_slice}):
             past = [b for b in history_slice if b["name"] == name and b["revision"] == rev]
             def score(v):
                 items = [b for b in past if b["variant"] == v and scored(b)]
                 return f'{sum(b["outcome"] == "win" for b in items)} / {len(items)}' if items else "—"
-            suggestion = select(past, name, rev)
+            suggestion = (focus_decision(past, name, rev)["variant"] if focused
+                          else select(past, name, rev))
             rotating = past[-1].get("rotate") and suggestion != past[-1]["variant"]
-            changes.append([opener, name, score("guard"), score("ranged"), score("native"),
+            changes.append([opener + (" · 自适应" if focused else ""), name,
+                            score("guard"), score("ranged"), score("native"),
                             sum(bool(b.get("costly")) for b in past if scored(b)),
                             "、".join(sorted({LABELS[b["variant"]] for b in past if b.get("blocked")})) or "—",
                             LABELS[suggestion] + ("（缺结算轮换）" if rotating else ""),
@@ -131,6 +135,24 @@ def last_route(base, current):
     return "—"
 
 
+def _focus_table(base, loop):
+    current = loop.get("current")
+    if loop.get("mode") != "focused" or not re.fullmatch("[a-f0-9]{32}", current or ""):
+        return ""
+    manifest = read_json(base / current / "manifest.json", {})
+    rows = []
+    for name, entry in manifest.items():
+        decision = entry.get("decision")
+        if decision and (entry["variant"] != "native" or decision["native_losses"] >= 3):
+            rows.append([name, f'{decision["native_losses"]} / {decision["native_total"]}',
+                         LABELS[entry["variant"]], decision["reason"]])
+    if not rows:
+        return ""
+    return ("<h2>自适应连刷 · 本局计划</h2>" +
+            table(["地图", "原版失败 / 核实场次", "本局部署", "选用原因"], rows) +
+            "<p>按本局开始前的普通作战记录选取。未列出的地图沿用原版，实际部署以战斗记录为准。</p>")
+
+
 def write_page(base, data=None):
     if data is None:
         data = read_json(base / "progress.json", {})
@@ -180,6 +202,7 @@ tr:last-child td{{border:0}}p{{font-size:13px}}td:last-child{{white-space:normal
 <header><small>集成战略　 /　 MAA 肉鸽进度</small><small>最后更新　{escape(stamp[:19].replace('T',' ') or '暂无')}　·　每 8 秒检查更新</small></header>
 <h1>沉沦者的黑流树海</h1><b style="color:{'#82eac6' if status=='运行中' else '#ffd08a'}">● {status}</b>{escape(message)}
 <article>{cards}</article>
+{_focus_table(base, loop)}
 <h2>最近探索</h2>
 {table(["开始时间","指定干员","开局招募记录","单关通过 / 已知","状态"], attempts[:5])}
 <h2>最近战斗</h2>

@@ -1,4 +1,4 @@
-"""Keep native MaaCore BlackFlow running between verified settlements."""
+"""Keep MaaCore BlackFlow running between verified settlements."""
 from __future__ import annotations
 
 import argparse
@@ -245,9 +245,9 @@ def leave_stalled_shop(floor):
             d.tap(1190, 545, 2)
 
 
-def single(folder, accepted, *, paused=False):
+def single(folder, accepted, *, paused=False, adaptive=False):
     cmd = [sys.executable, "-X", "utf8", "-u", "-m", "autostory.blackflow",
-           "--run", "--native", "--continuous", "--child", folder.name,
+           "--run", "--adaptive" if adaptive else "--native", "--continuous", "--child", folder.name,
            "--opening", "mechanic", "--accepted", str(accepted), "--serial", care.SERIAL]
     flags = ("--resume-paused",) if paused else (None, "--resume-opening", "--resume-map")
     for flag in flags:
@@ -274,21 +274,26 @@ def single(folder, accepted, *, paused=False):
                 print(now(), "前台检测中断，等待原局地图", flush=True)
                 wait_for_map(folder, floor)
             print(now(), "核对原局地图后续接一次", flush=True)
-            return single(folder, accepted, paused=True)
+            return single(folder, accepted, paused=True, adaptive=adaptive)
     return read_json(folder / "result.json", {})
 
 
-def supervise(accepted, after, marker, first, resume=None):
+def supervise(accepted, after, marker, first, resume=None, *, adaptive=False):
     arm_stop_threshold(accepted)
     BASE.mkdir(parents=True, exist_ok=True)
     explicit_restart = False
     info = dict(make_identity("blackflow_loop", "BlackFlow"), completed=0, wins=0,
-                opening="机械师", accepted_ns=accepted)
+                opening="机械师", accepted_ns=accepted, mode="focused" if adaptive else "native")
     if resume:
         prior = read_json(STATE, {})
         if (not bf.re_full_id(resume) or prior.get("state") != "blocked"
                 or prior.get("current") != resume or prior.get("opening") != "机械师"):
             raise RuntimeError("未找到指定的中断局")
+        prior_mode = prior.get("mode", "native")
+        if prior_mode not in ("native", "focused") or (adaptive and prior_mode != "focused"):
+            raise RuntimeError("续接不能切换部署模式，请保留原局配置")
+        info["mode"] = prior_mode
+        adaptive = prior_mode == "focused"
         previous = read_json(BASE / resume / "state.json", {})
         info.update(completed=prior["completed"], wins=prior["wins"], current=resume,
                     resume_from_ns=previous.get("accepted_ns", prior["accepted_ns"]), started=prior["started"])
@@ -350,13 +355,14 @@ def supervise(accepted, after, marker, first, resume=None):
             check()
             folder = BASE / (resume or uuid.uuid4().hex)
             explicit_restart = False
-            note("running", "MAA 原版探索 " + folder.name, current=folder.name)
+            label = "自适应连刷" if adaptive else "MAA 原版探索"
+            note("running", label + " " + folder.name, current=folder.name)
             if resume:
-                row = single(folder, accepted, paused=True)
+                row = single(folder, accepted, paused=True, adaptive=adaptive)
                 info.pop("resume_from_ns", None)
                 resume = None
             else:
-                row = single(folder, accepted)
+                row = single(folder, accepted, adaptive=adaptive)
             if not verify_return(folder, row):
                 raise RuntimeError("本局结算不明，保留探索，禁止重复开局")
             won = (row.get("settlement") or {}).get("game_pass") is True
@@ -373,14 +379,30 @@ def supervise(accepted, after, marker, first, resume=None):
         raise
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
+    parser.add_argument("--adaptive", action="store_true", help="仅在原版反复失利的地图试用自适应部署")
+    parser.add_argument("--preview", action="store_true", help="只读预览自适应部署，不连接模拟器")
     parser.add_argument("--after", type=int)
     parser.add_argument("--marker", type=int)
     parser.add_argument("--first")
     parser.add_argument("--resume-current")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.preview:
+        from .blackflow_report import LABELS
+        plan = bf.focus_plan(bf.results(BASE), bf.parameters("mechanic", continuous=True),
+                             bf.binary_version(), MAA)
+        print(f"机械师开局 · 保密等级 {bf.TARGET} · {len(plan)} 张候选地图 · 离线预览")
+        for name, row in plan.items():
+            print(f'{name}  原版 {row["native_losses"]} 负 / {row["native_total"]} 场'
+                  f'  → {LABELS[row["variant"]]}  {row["reason"]}')
+        return
     if args.after and (args.resume_current or not (args.marker and args.first)):
         parser.error("交接需核实原进程和首局时间")
     with TaskLock(BASE / "loop.lock"):
-        supervise(time.time_ns(), args.after, args.marker, args.first, args.resume_current)
+        supervise(time.time_ns(), args.after, args.marker, args.first, args.resume_current,
+                  adaptive=args.adaptive)
+
+
+if __name__ == "__main__":
+    main()

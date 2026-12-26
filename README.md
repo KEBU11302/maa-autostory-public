@@ -17,7 +17,7 @@ git clone https://github.com/KEBU11302/maa-autostory-public.git
 - [银凇止境](AutoStory/autostory/sami_loop.py) 支持在已识别的地图节点存档让行，并在恢复时复核主题、楼层和地图。
 - [日常托管](AutoStory/care.py) 与 [基建轮班](AutoStory/shift243.py) 共享时间窗口。需要自行配置本地模板及班表。
 
-**[黑流树海自动优化](AutoStory/BLACKFLOW.md)** 提供独立的[源码入口](AutoStory/autostory/blackflow.py)。它根据每局的部署记录、单关结果和生命值变化，为下次探索选择部署顺序。当前覆盖前三层的 17 张常规地图，仍在进行实战验证。
+**[黑流树海自动优化](AutoStory/BLACKFLOW.md)** 提供独立的[源码入口](AutoStory/autostory/blackflow.py)。它根据每局的部署记录、单关结果和生命值变化，为下次探索选择部署顺序。当前覆盖前三层的 17 张常规地图，仍在进行实战验证。 机械师连刷可用 `--preview` 只读预览，或从[自适应连刷入口](AutoStory/启动黑流自适应连刷.cmd)启用按原版败率调整部署的模式。
 
 **[旧关自动补打](AutoStory/autostory/backlog.py)**。桌面端点「旧关自动补打」，网页端选「辅助操作 → 旧关自动补打」。首次使用请先[准备关卡数据并扫描进度](docs/USAGE.md)。程序会跨章节复查缺星记录，演习满星后再消耗理智。
 

@@ -53,8 +53,14 @@ RANGED_ALTERNATIVES = {
 }
 
 
-def alternate(name, variant):
-    return RANGED_ALTERNATIVES.get(name) if variant == "ranged" else None
+def alternate(name, variant, *, focused=False):
+    if variant != "ranged":
+        return None
+    if focused and name == "灌水贤者":
+        # The mechanic opening often recruits Click. Facing right covers
+        # both (6,4) and (7,2) even with her initial three-by-three range.
+        return "64L 53R 72L 83L"
+    return RANGED_ALTERNATIVES.get(name)
 
 
 def plan(name, variant, tiles, groups, positions=None):
@@ -83,7 +89,7 @@ def fingerprint(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
-def candidates(maa):
+def candidates(maa, *, focused=False):
     resource = Path(maa) / "resource"
     theme = resource / "roguelike/BlackFlow"
     groups = {g["name"] for g in read_json(theme / "recruitment.json")["priority"]}
@@ -102,7 +108,7 @@ def candidates(maa):
         # Keep the base revision stable when only the alternate formation changes.
         # The alternate itself is matched separately before reusing observations.
         revision = fingerprint([layouts[0], variants])
-        if positions := alternate(name, "ranged"):
+        if positions := alternate(name, "ranged", focused=focused):
             variants["ranged"] = plan(name, "ranged", layouts[0], groups, positions)
         yield name, revision, variants
 
@@ -165,7 +171,7 @@ def adjust_routing(maa, root):
     return False
 
 
-def build_overlay(maa, root, choose):
+def build_overlay(maa, root, choose, *, focused=False):
     resource = Path(root) / "resource"
     if resource.exists():
         raise FileExistsError("禁止复用已有策略目录")
@@ -175,11 +181,11 @@ def build_overlay(maa, root, choose):
               for k in ("Abandon", "AbandonConfirm", "ExitThenAbandon")}
     write_json(resource / "tasks/guard.json", guards)
     manifest = {}
-    for name, revision, variants in candidates(maa):
+    for name, revision, variants in candidates(maa, focused=focused):
         v = choose(name, revision)
         if v not in VARIANTS:
             raise ValueError(v)
-        manifest[name] = {"variant": v, "revision": revision, "alternate": alternate(name, v)}
+        manifest[name] = {"variant": v, "revision": revision, "alternate": alternate(name, v, focused=focused)}
         if v != "native":
             write_json(resource / "roguelike/BlackFlow/autopilot" / (name + ".json"), variants[v])
     return manifest

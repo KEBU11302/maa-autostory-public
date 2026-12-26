@@ -131,8 +131,12 @@ def summarize(events, lines, manifest, locations=None):
                 confirmed_defeat=confirmed and not settlements and started == 1 and aligned)
 
 
-def samples(results, profile, difficulty, *, include_rejections=False):
+def samples(results, profile, difficulty, *, include_rejections=False, focused=False):
     for result in results:
+        if focused and (result.get("entry_difficulty") != difficulty
+                        or result.get("mode") not in ("native", "focused")
+                        or result.get("route", "standard") != "standard"):
+            continue
         s = result.get("settlement") or {}
         if (result.get("mode") == "reference" or result.get("profile") != profile or result.get("started") != 1
                 or result.get("state") != "done" or not result.get("core_seen")
@@ -143,7 +147,10 @@ def samples(results, profile, difficulty, *, include_rejections=False):
                   and result.get("entry_difficulty") == difficulty)
         for b in result["battles"]:
             if (b["node"] != "battle_normal" or b["variant"] not in VARIANTS
-                    or b.get("alternate") != alternate(b["name"], b["variant"])):
+                    or b.get("alternate") != alternate(b["name"], b["variant"], focused=focused)):
+                continue
+            if focused and (not b.get("ended") or b.get("evidence") not in END_FLAGS
+                            or END_FLAGS[b["evidence"]] != b.get("outcome")):
                 continue
             if b.get("voided"):
                 if (include_rejections and (complete or failed) and b["outcome"] == "loss"
@@ -168,10 +175,38 @@ def scored(battle):
     return not battle.get("voided") and not battle.get("rotate")
 
 
-def select(history, name, revision):
+def focus_decision(history, name, revision):
+    """Gate experiments on verified native results for this exact layout."""
+    matched = [b for b in history if b["name"] == name and b["revision"] == revision]
+    baseline = [b for b in matched if b["variant"] == "native" and scored(b)]
+    losses = sum(b["outcome"] == "loss" for b in baseline)
+    total = len(baseline)
+    choice = "native"
+    if total < 4:
+        reason = "原版有效样本不足 4 场"
+    elif losses < 3 or losses * 5 < total * 3:
+        reason = "原版未达到试验条件"
+    elif name in ("灌水贤者", "生存习性") and not any(b["variant"] != "native" for b in matched):
+        choice = "ranged"
+        reason = "首次试用高台先手覆盖两路"
+    else:
+        choice = select(matched, name, revision, focused=True)
+        reason = "按同图实绩选策" if choice != "native" else "根据试验记录回退原版"
+    return dict(variant=choice, native_total=total, native_losses=losses, reason=reason,
+                revision=revision)
+
+
+def select(history, name, revision, *, focused=False):
     """Try an alternative after failure, then compare smoothed rates and periodically retest."""
     matched = [b for b in history if b["name"] == name and b["revision"] == revision]
     blocked = {b["variant"] for b in matched if b.get("blocked")}
+    if focused:
+        # Retire each failed experiment independently. One blocked formation
+        # must not keep the other zero-win formation in rotation forever.
+        for v in VARIANTS[:2]:
+            results = [b["outcome"] for b in matched if b["variant"] == v and scored(b)]
+            if len(results) >= 2 and "win" not in results:
+                blocked.add(v)
     choices = [v for v in VARIANTS if v == "native" or v not in blocked]
     if matched and matched[-1].get("retest") and "ranged" in choices:
         return "ranged"
@@ -192,6 +227,9 @@ def select(history, name, revision):
     if not past:
         return choices[0]
     last = past[-1]
+    if (focused and last["variant"] != "native" and counts[last["variant"]] == 1
+            and last["outcome"] == "win" and not last.get("costly")):
+        return last["variant"]
     if last["outcome"] == "loss" or last.get("costly") or len(past) % 5 == 0:
         for v in choices:
             if not counts[v]:

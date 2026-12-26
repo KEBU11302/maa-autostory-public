@@ -12,7 +12,7 @@ import uuid
 from . import workflow
 from . import blackflow_navigation as navigation
 from .blackflow_plans import adjust_routing, build_overlay, candidates, fingerprint, pace_defeat
-from .blackflow_stats import key, samples, select, summarize
+from .blackflow_stats import focus_decision, key, samples, select, summarize
 from .blackflow_recovery import TARGET, map_overlay, opening_overlay, retryable_map, retryable_opening
 from .common import (DATA, MAA, ROOT, DeviceLock, arm_stop_threshold, assert_gui_idle,
                      check_stop, log, now, read_json, write_json)
@@ -26,18 +26,39 @@ OPENINGS = {
 }
 
 
-def parameters(opening):
+def parameters(opening, *, continuous=False):
     squad, roles, name, support = OPENINGS[opening]
     # Preserve the selected difficulty. Only a matching settlement enters the comparison.
     return dict(theme="BlackFlow", mode=0, difficulty=-1, squad=squad, roles=roles,
                 core_char_list=[dict(name=name, use_support=support)],
                 use_nonfriend_support=support, investment_enabled=False, starts_count=1,
-                stop_at_max_level=True, stop_at_final_boss=False,
+                stop_at_max_level=not continuous, stop_at_final_boss=False,
                 blackflow_strategy="ending1", refresh_trader_with_dice=False)
 
 
 def profile_id(params, version):
     return fingerprint([params, version])
+
+
+def focus_plan(history, params, version, maa, overlay=None):
+    """Share one selector between the offline preview and a fresh loop child."""
+    profile = profile_id(params, version)
+    past = list(samples(history, profile, TARGET, include_rejections=True, focused=True))
+    decisions = {}
+
+    def choose(name, revision):
+        row = focus_decision(past, name, revision)
+        decisions[name] = row
+        return row["variant"]
+
+    if overlay is None:
+        for name, revision, _ in candidates(maa, focused=True):
+            choose(name, revision)
+        return decisions
+    manifest = build_overlay(maa, overlay, choose, focused=True)
+    for name, plan in manifest.items():
+        plan["decision"] = decisions[name]
+    return manifest
 
 
 def results(base):
@@ -133,9 +154,7 @@ def run_one(folder, args):
         raise RuntimeError("模拟器发生变化，停止后续探索")
     if foreground(d) != GAME:
         raise RuntimeError("游戏不在前台")
-    params = parameters(args.opening)
-    if continuous:
-        params["stop_at_max_level"] = False
+    params = parameters(args.opening, continuous=continuous)
     paused = getattr(args, "resume_paused", None)
     resume_map = getattr(args, "resume_map", None) or paused
     tickets = False
@@ -143,7 +162,7 @@ def run_one(folder, args):
     # Use a hash of the running binary as the version boundary even for custom builds.
     version = binary_version()
     history = results(BASE)
-    mode = "native" if args.native else "adaptive"
+    mode = "native" if args.native else ("focused" if continuous else "adaptive")
     if resume:
         previous = read_json(folder / "result.json", {})
         if (not history or history[-1] != previous or previous.get("version") != version
@@ -195,21 +214,23 @@ def run_one(folder, args):
             write_json(folder / "resumed.json", previous)
     else:
         write_json(folder / "params.json", params)
-    past = list(samples(history, profile_id(params, version), TARGET, include_rejections=True))
-    def choose(name, revision):
-        return "native" if args.native else select(past, name, revision)
-
     if resume:
         manifest = read_json(folder / "manifest.json")
+    elif mode == "focused":
+        manifest = focus_plan(history, params, version, MAA, folder / "overlay")
     else:
+        past = list(samples(history, profile_id(params, version), TARGET, include_rejections=True))
+        def choose(name, revision):
+            return "native" if args.native else select(past, name, revision)
         manifest = build_overlay(MAA, folder / "overlay", choose)
+    if not resume:
         write_json(folder / "manifest.json", manifest)
     if not manifest:
         raise RuntimeError("未找到兼容地图，未开局")
     route = "standard"
-    if not resume and not args.native and pace_defeat(MAA, folder / "overlay"):
+    if not resume and mode == "adaptive" and pace_defeat(MAA, folder / "overlay"):
         log("黑流树海 · 失败后首次翻页等待结算加载")
-    if not resume and not args.native and adjust_routing(MAA, folder / "overlay"):
+    if not resume and mode == "adaptive" and adjust_routing(MAA, folder / "overlay"):
         route = "no_employ_bonus"
         log("黑流树海 · 应急助力只执行离开，本局取消该节点的额外优先级")
     ident = make_identity("roguelike", "BlackFlow")
@@ -419,7 +440,9 @@ def main():
     parser.add_argument("--collect", action="store_true", help="检查黑流树海等级奖励，单独使用时仅从主题入口领取")
     parser.add_argument("--runs", type=int, choices=(1, 2, 3), default=1)
     parser.add_argument("--opening", choices=OPENINGS, default="wine")
-    parser.add_argument("--native", action="store_true", help="对照组，仅使用原版部署")
+    deployment = parser.add_mutually_exclusive_group()
+    deployment.add_argument("--native", action="store_true", help="对照组，仅使用原版部署")
+    deployment.add_argument("--adaptive", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--continuous", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--accepted", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--serial", help=argparse.SUPPRESS)
@@ -429,7 +452,11 @@ def main():
     recovery.add_argument("--resume-map", help=argparse.SUPPRESS)
     recovery.add_argument("--resume-paused", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.continuous and not (args.child and args.native and args.run and args.serial == "127.0.0.1:16384"):
+    if args.adaptive and not args.continuous:
+        parser.error("自适应连刷请从 autostory.blackflow_loop 启动")
+    if args.continuous and not (args.child and (args.native or args.adaptive) and args.run
+                                and args.opening == "mechanic" and not args.collect
+                                and args.serial == "127.0.0.1:16384"):
         parser.error("连续模式请从 autostory.blackflow_loop 启动")
     if args.resume_paused and not args.continuous:
         parser.error("仅允许从连刷控制器续接")
