@@ -154,3 +154,8 @@ desktop.ini
 *.pem
 AutoStory/tests/fixtures/operator-*
 AutoStory/tests/test_profile099.py
+
+# Local monitoring, private native builds and account captures
+AutoStory/ops.json
+AutoStory/native/
+AutoStory/tests/fixtures/sami-portal-*.png

@@ -1,4 +1,4 @@
-"""Story-only nodes in Stars Don't Sleep. No combat-start or refill inputs."""
+"""Story-only event nodes. No combat-start or refill inputs."""
 from .common import DATA,check_stop,log,write_json,read_json,now
 from .recovery import story_action
 from .startup import GAME,foreground
@@ -17,8 +17,16 @@ def _find(texts,label):
 
 
 def finish_story(nav,code,following=None):
-    if code not in ('DS-ST-1','DS-ST-2','DS-ST-3'):raise ValueError(code)
-    base=DATA/'events/act56side_stories'/code
+    if code in ('UR-ST-1','UR-ST-2','UR-ST-3'):
+        from .rerun_event import controls, require_open
+        require_open()
+        folder='act47sre_stories'
+    elif code in ('DS-ST-1','DS-ST-2','DS-ST-3'):
+        controls=map_controls
+        folder='act56side_stories'
+    else:
+        raise ValueError(code)
+    base=DATA/'events'/folder/code
     result=base/'result.json'
     if read_json(result,{}).get('completed'):return
     log(f'开始处理活动剧情 {code}')
@@ -32,7 +40,7 @@ def finish_story(nav,code,following=None):
         check_stop()
         image=nav.d.shot(base/f'{i:02}.png');texts=nav.v.texts(image)
         write_json(base/f'{i:02}.json',texts)
-        if map_controls(texts):
+        if controls(texts):
             if (following and _find(texts,following)) or ('reward' in actions and not following):
                 write_json(result,dict(completed=True,code=code,at=now(),actions=actions,unlocked=following))
                 log(f'{code} 剧情处理完成，已确认返回活动地图')

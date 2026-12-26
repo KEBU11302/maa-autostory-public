@@ -121,13 +121,24 @@ def run_one(folder, args):
     if task_running(DATA):
         raise RuntimeError("已有任务运行")
     require_deployment_task(MAA)
-    d = Device()
+    continuous = getattr(args, "continuous", False)
+    if continuous:
+        import care
+        care.idle()
+        d = care.LocalDevice()
+        d.guard()
+    else:
+        d = Device()
     if args.serial and d.serial != args.serial:
         raise RuntimeError("模拟器发生变化，停止后续探索")
     if foreground(d) != GAME:
         raise RuntimeError("游戏不在前台")
     params = parameters(args.opening)
-    resume_map = getattr(args, "resume_map", None)
+    if continuous:
+        params["stop_at_max_level"] = False
+    paused = getattr(args, "resume_paused", None)
+    resume_map = getattr(args, "resume_map", None) or paused
+    tickets = False
     resume = getattr(args, "resume_opening", None) or resume_map
     # Use a hash of the running binary as the version boundary even for custom builds.
     version = binary_version()
@@ -140,16 +151,43 @@ def run_one(folder, args):
             raise RuntimeError("无法核对同一局的断点，保留现场")
         history.pop()
         vision = navigation.reader()
+        if paused and retryable_opening(folder, previous, d.serial, paused=True):
+            resume_map = None
+            tickets = (folder / "resumed.json").exists()
         if resume_map:
-            floor = retryable_map(folder, previous, d.serial)
+            if paused:
+                from .blackflow_recovery import paused_floor
+                floor = paused_floor(folder, previous, d.serial)
+            else:
+                floor = retryable_map(folder, previous, d.serial)
             titles = read_json(MAA / "resource/tasks/Roguelike/BlackFlow.json")["BlackFlow@Roguelike@NextLevel"]["text"]
             if not floor or not navigation.idle_map(vision, d.shot(), titles[floor - 1]) or foreground(d) != GAME:
                 raise RuntimeError("未确认规划中断时的楼层，保留现场")
             map_overlay(folder)
+            last_line = (folder / "events.ndjson").read_text(encoding="utf8").splitlines()[-1]
+            write_json(folder / "last_resume_event.json", json.loads(last_line))
             write_json(folder / "map_resumed.json", previous)
+        elif tickets:
+            if params["roles"] != "稳扎稳打" or not navigation.initial_tickets(vision, d.shot()) or foreground(d) != GAME:
+                raise RuntimeError("未核实初始招募券")
+            prefix = "BlackFlow@Roguelike@"
+            write_json(folder / "overlay/resource/tasks/roles_retry.json", {
+                prefix + "Begin": {"next": [prefix + "RecruitMain"]},
+                prefix + "StartExplore": {"action": "Stop", "next": []},
+            })
         else:
-            if not retryable_opening(folder, previous, d.serial):
+            if not retryable_opening(folder, previous, d.serial, paused=bool(paused)):
                 raise RuntimeError("未确认招募中断，保留现场")
+            if continuous:
+                for close in (True, False):
+                    action = navigation.opening_action(vision, d.shot(), params["roles"])
+                    if not action or (action == (646, 550)) != close:
+                        continue
+                    if action != navigation.opening_action(vision, d.shot(), params["roles"]):
+                        raise RuntimeError("招募画面发生变化")
+                    care.idle()
+                    d.guard()
+                    d.tap(*action, 2)
             roi = navigation.selected_roles(vision, d.shot(), params["roles"])
             if not roi or foreground(d) != GAME:
                 raise RuntimeError("招募组合或确认提示不匹配，保留现场")
@@ -253,6 +291,11 @@ def run_one(folder, args):
     def poll():
         nonlocal last, captured
         t = time.monotonic()
+        if continuous:
+            # A foreground window plus any recent desktop input is not evidence
+            # of a takeover. Check that heuristic between games in the supervisor.
+            if (BASE / "STOP").exists() or (care.ROOT / "PAUSE").exists():
+                raise InterruptedError("已收到暂停信号，保留当前探索")
         if t - progress > 780:
             raise RuntimeError("长时间未收到关卡进展，保留现场")
         if t - last >= (6 if fighting else 10):
@@ -284,6 +327,11 @@ def run_one(folder, args):
                     or foreground(d) != GAME):
                 raise RuntimeError("楼层已变化，停止恢复")
             log(f"黑流树海 · 从第 {floor} 层地图重新规划")
+        elif tickets:
+            if not navigation.initial_tickets(vision, d.shot()) or foreground(d) != GAME:
+                raise RuntimeError("初始招募页发生变化")
+            write_json(folder / "tickets_resumed.json", previous)
+            log("黑流树海 · 同局初始招募券已核实，继续招募")
         elif resume:
             second = navigation.selected_roles(vision, d.shot(folder / "roles.png"), params["roles"])
             if second != roi or foreground(d) != GAME:
@@ -372,14 +420,20 @@ def main():
     parser.add_argument("--runs", type=int, choices=(1, 2, 3), default=1)
     parser.add_argument("--opening", choices=OPENINGS, default="wine")
     parser.add_argument("--native", action="store_true", help="对照组，仅使用原版部署")
+    parser.add_argument("--continuous", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--accepted", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--serial", help=argparse.SUPPRESS)
     parser.add_argument("--child", help=argparse.SUPPRESS)
     recovery = parser.add_mutually_exclusive_group()
     recovery.add_argument("--resume-opening", help=argparse.SUPPRESS)
     recovery.add_argument("--resume-map", help=argparse.SUPPRESS)
+    recovery.add_argument("--resume-paused", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    resuming = args.resume_opening or args.resume_map
+    if args.continuous and not (args.child and args.native and args.run and args.serial == "127.0.0.1:16384"):
+        parser.error("连续模式请从 autostory.blackflow_loop 启动")
+    if args.resume_paused and not args.continuous:
+        parser.error("仅允许从连刷控制器续接")
+    resuming = args.resume_opening or args.resume_map or args.resume_paused
     if resuming and (not args.run or not re_full_id(resuming) or args.child and args.child != resuming):
         parser.error("invalid opening")
     if args.collect and not args.run:

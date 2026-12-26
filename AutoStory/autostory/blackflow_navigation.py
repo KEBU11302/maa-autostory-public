@@ -33,6 +33,38 @@ def difficulty(vision, image):
     return None
 
 
+def initial_tickets(vision, image):
+    if image.shape[:2] != (720, 1280):
+        return False
+    texts = vision.texts(image)
+    labels = (("初始招募", (570, 5, 785, 75)), ("重装招募券", (258, 293, 445, 360)),
+              ("术师招募券", (545, 293, 735, 360)), ("狙击招募券", (834, 293, 1025, 360)))
+    return bool(not blocked_overlay(texts) and fixed_regions(texts, labels) and all(
+        vision.match(image, "BlackFlow@Roguelike@Recruit", (x-115, 465, 230, 110), .92)
+        for x in (351, 640, 929)))
+
+
+def opening_action(vision, image, roles):
+    """Only the special inhibitor overlay or an unselected named card."""
+    if image.shape[:2] != (720, 1280):
+        return None
+    texts = vision.texts(image)
+    if blocked_overlay(texts) or not fixed_regions(texts, (("选择招募组合", (535, 5, 815, 78)),)):
+        return None
+    if fixed_regions(texts, (("特殊抑制器", (545, 240, 705, 300)),
+                             ("目标生命上限+2，回复2目标生命", (545, 296, 865, 345)))):
+        import cv2
+        cross = cv2.cvtColor(image[532:568, 628:664], cv2.COLOR_BGR2GRAY)
+        if all((line > 115).sum() >= 24 for line in (cross.diagonal(), cross[:, ::-1].diagonal())):
+            return (646, 550)
+        return None
+    hits = [t for t in texts if t["text"] == roles and t["score"] >= .95
+            and 140 < t["x"] < 1140 and 458 < t["y"] < 481]
+    if len(hits) == 1 and not any("你确定" in t["text"] for t in texts):
+        return (round(hits[0]["x"]), 365)
+    return None
+
+
 def selected_roles(vision, image, roles):
     """Find the confirmation on the selected card, not an adjacent unselected role."""
     if image.shape[:2] != (720, 1280):

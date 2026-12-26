@@ -22,6 +22,16 @@ def execute(args):
         if args.action=='auto-jobs':
             from autostory.auto_jobs import load_config
             auto_config=load_config()
+            if auto_config['push']=='event':
+                from autostory.rerun_event import require_open
+                from autostory.active_event import pending_formals, RERUN_ROUTE
+                require_open()
+                if pending_formals(RERUN_ROUTE):
+                    raise RuntimeError('活动有未核实的正式作战，请先用限时活动连推恢复结算')
+            if auto_config['push']=='backlog':
+                from autostory.backlog import open_attempts
+                if open_attempts(read_json(DATA/'backlog.json',{}).get('budget',{})):
+                    raise RuntimeError('旧关有未核实的正式作战，请先用旧关自动补打恢复结算')
         with DeviceLock():
             if args.action=='diagnose':
                 from autostory.diagnostics import run_diagnostics
@@ -44,13 +54,14 @@ def execute(args):
                 proxy_fight.validate_request(args.chapter,args.mode,args.times,progress)
             from autostory.startup import ensure_ready
             allow_settlement=(args.action in ('run','run-all','resume-all') or
-                              (auto_config is not None and auto_config['push']!='none'))
+                              (auto_config is not None and auto_config['push'] in ('smart','resume','new')))
             if args.action=='run-backlog':
                 from autostory.backlog import open_attempts
                 allow_settlement=bool(open_attempts(read_json(DATA/'backlog.json',{}).get('budget',{})))
             on_event=False
-            if args.action=='run-event':
-                from autostory.active_event import event_screen
+            rerun_proxy=args.action=='fight' and args.chapter in {f'UR-{n}' for n in range(1,9)}
+            if args.action=='run-event' or rerun_proxy:
+                from autostory.rerun_event import event_screen
                 on_event=event_screen(d,v)
             if not on_event:
                 ensure_ready(d,v,allow_launch=args.action not in ('scan-current','run-current'),
@@ -63,10 +74,11 @@ def execute(args):
                                 message=f'代理作战 {args.chapter} ×{args.times}')
                 from autostory.core import Core
                 core=Core(d)
-                try:result=proxy_fight.run_proxy(core,args.chapter,args.times,progress=progress)
+                try:
+                    nav=Navigator(d,v,core) if rerun_proxy else None
+                    result=proxy_fight.run_proxy(core,args.chapter,args.times,progress=progress,event_nav=nav)
                 finally:core.close()
-                result['message']=f'代理作战完成：{args.chapter} ×{args.times}'
-                log(f'代理作战结束：{args.chapter} ×{args.times} 状态 {result.get("status")}')
+                log(result['message'])
                 return result
             if args.action=='auto-jobs':
                 # Native MAA daily tasks first, then an optional hand-off to the
@@ -81,6 +93,19 @@ def execute(args):
                     if auto_config['push']=='none':
                         return {**job_result,'message':job_result['message'],
                                 'summary':{'auto_jobs':job_result}}
+                    if auto_config['push'] in ('event','backlog'):
+                        check_stop()
+                        nav.home()
+                        runner=Runner(core,nav)
+                        if auto_config['push']=='event':
+                            from autostory.rerun_event import run_event
+                            result=run_event(nav,runner)
+                        else:
+                            from autostory.backlog import run_backlog
+                            result=run_backlog(nav,runner,getattr(args,'run_id',None))
+                        result.setdefault('summary',{})['auto_jobs']=job_result
+                        result['message']=job_result['message']+'。'+result['message']
+                        return result
                     from autostory.dashboard import resume_info
                     campaign=read_json(DATA/'campaign-results.json',{})
                     resume=resume_info(campaign,False)
@@ -145,7 +170,7 @@ def execute(args):
                             from autostory.backlog import run_backlog
                             return run_backlog(nav,runner,getattr(args,'run_id',None))
                         if args.action=='run-event':
-                            from autostory.active_event import run_event
+                            from autostory.rerun_event import run_event
                             return run_event(nav,runner)
                         from autostory.recovery import PracticeBudgetExhausted
                         try:
@@ -201,7 +226,7 @@ def build_parser():
 def main():
     entry_ns=time.time_ns()
     args=build_parser().parse_args()
-    if args.action=='run-event':args.chapter='DS'
+    if args.action=='run-event':args.chapter='UR'
     if args.action=='run-backlog':args.chapter='ALL'
     if args.resume_chapter and args.action!='run-pending':
         raise ValueError('--resume-chapter 只能用于 run-pending')

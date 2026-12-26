@@ -19,7 +19,7 @@ from .run_ledger import stage_entry,reserve_practice,transition,validate_stages,
 from .operator_details import OperatorInspector
 from .skill_training import SkillTrainer,TrainingUnavailableError,training_plan
 from .recovery import (PracticeFailure,FormalFailure,RecoveryFailure,PracticeBudgetExhausted,StateIntegrityError,
-                       failure_screen,recover_practice)
+                       empty_exercise_medals,failure_screen,recover_practice)
 
 
 def formal_limit(config):
@@ -103,6 +103,19 @@ def candidate_priority(candidate):
     return (match.get('status')=='blocked',bool(match.get('needs_support')),unknown,len(assigned) or 99,-candidate.get('like',0),identity)
 
 
+def pending_priority(candidate):
+    """Rank already-owned assignments without treating one missing note as N risks."""
+    blocked, support, unknown, count, popularity, ident = candidate_priority(candidate)
+    missing = sum(op.get('unknown', []).count('作者未完整注明练度')
+                  for op in candidate.get('match', {}).get('assignment', []))
+    # Keep real skill and module uncertainty above community votes. Within
+    # the same order of magnitude, prefer a shorter reproducible lineup.
+    votes = max(0, -popularity)
+    tier = len(str(votes)) if votes else 0
+    return (blocked, support, unknown[:2], unknown[2]-missing, bool(missing),
+            -tier, count, popularity, ident)
+
+
 def stage_priority(stage):
     eligible=[c for c in stage.get('candidates',[]) if c.get('match',{}).get('status')!='blocked']
     if stage.get('state') not in ('uncleared','partial') or not eligible:return (1,1,(999,999,999),999,999,stage['code'])
@@ -174,7 +187,7 @@ def build_plan(prefix, *, pending_only=False, target=None):
                     'url':item.get('source_url',f'https://prts.plus/copilot/{item["id"]}'),
                     'source':item.get('source','PRTS Plus'),'provenance':item.get('provenance',[]),
                     'like':item.get('like',0),'match':match})
-            record['candidates'].sort(key=candidate_priority)
+            record['candidates'].sort(key=pending_priority if pending_only else candidate_priority)
             record['search']=getattr(store,'last_search',{})
         plan.append(record)
         if record['candidates']:
@@ -228,6 +241,7 @@ class Runner:
         evidence=DATA/'screens'/'settlements'/f'{int(time.time())}-{code}-{mode}-{"trial" if trial else "battle"}'
         self.last_result_evidence=evidence
         partial_frames=0
+        empty_frames=0
         sync_frames=0;retried=False
         story_opened=story_skipped=False
         for index in range(35):
@@ -237,6 +251,7 @@ class Runner:
             try:texts=self.v.texts(im)
             except OCRBackendChanged:
                 partial_frames=0
+                empty_frames=0
                 sync_frames=0
                 write_json(evidence/f'{index:02d}.json',{'at':now(),'discarded':'OCR backend changed; recapture required'})
                 continue
@@ -246,8 +261,13 @@ class Runner:
             partial=None
             if mode=='normal' and not win and is_settlement(texts):
                 partial=self.v.match(im,'StageDrops-Stars-2',(30,240,310,160),.92)
+            # A lost raid exercise can show the same three dark emblems
+            # as a normal loss. Wait here before acknowledging the page.
+            empty=(trial and mode in ('normal','raid') and not win and not partial
+                   and empty_exercise_medals(im,texts,code))
+            empty_frames=empty_frames+1 if empty else 0
             write_json(evidence/f'{index:02d}.json',{'at':now(),'words':words,'match':win,'template':template,
-                                                    'two_star_match':partial})
+                                                    'two_star_match':partial,'empty_exercise_frames':empty_frames})
             if failure_screen(texts):return False
             if win and header_matches(texts,code):
                 return True
@@ -283,6 +303,12 @@ class Runner:
                 else:time.sleep(.5)
                 continue
             sync_frames=0
+            if empty:
+                partial_frames=0
+                if empty_frames>=3:
+                    raise PracticeFailure(f'{code} 演习结算连续三帧均为零星',evidence)
+                time.sleep(.8)
+                continue
             if partial:
                 if not header_matches(texts,code):raise RuntimeError('二星结算关卡编号未确认，停止后续操作')
                 partial_frames+=1
@@ -292,7 +318,7 @@ class Runner:
                 time.sleep(.8)
                 continue
             partial_frames=0
-            if mode=='normal' and is_settlement(texts) and index<3:
+            if (mode=='normal' or (trial and mode=='raid')) and is_settlement(texts) and index<3:
                 time.sleep(.8)
                 continue
             # Acknowledge mission-complete transition / experience page only.
@@ -498,11 +524,12 @@ class Runner:
         if existing_only:write_json(DATA/'run-results.json',[])
         def match_for_run(doc):
             return candidate_match(doc,box,existing_only=True) if existing_only else candidate_match(doc,box)
-        def record(code,mode,result,job=None,reason='',evidence=None):
+        def record(code,mode,result,job=None,reason='',evidence=None,*,skip_kind=None):
             row={'code':code,'mode':mode,'result':result,'at':now()}
             if job is not None:row['job']=job
             if reason:row['reason']=reason
             if evidence:row['evidence']=str(evidence)
+            if skip_kind:row['skip_kind']=skip_kind
             outcomes.append(row);write_json(DATA/'run-results.json',outcomes)
         def checkpoint(state='running'):
             if callable(getattr(self,'campaign_checkpoint',None)):self.campaign_checkpoint()
@@ -524,11 +551,11 @@ class Runner:
                 record(code,mode,'skipped',reason='；'.join(blockers));continue
             if type(cost) is not int or cost<0 or cost>budget:
                 record(code,mode,'skipped',reason='关卡理智消耗未知或超过本轮剩余预算');continue
-            rank=getattr(self,'event_rank',None) or candidate_priority
+            rank=getattr(self,'event_rank',None) or (pending_priority if pending_only else candidate_priority)
             eligible=sorted((x for x in stage['candidates'] if x['match']['status']!='blocked'),key=rank)
             if not eligible:
                 log(f'{code} 无符合已有干员条件的作业，跳过')
-                record(code,mode,'skipped',reason='没有符合当前干员条件的候选作业');continue
+                record(code,mode,'skipped',reason='没有符合当前干员条件的候选作业',skip_kind='no_candidates');continue
             self.current_code=code;self.current_mode=mode
             attempted.add(key)
             item=stage_entry(ledger,key,candidate_limit)
@@ -774,7 +801,9 @@ class Runner:
             if not cleared and not (outcomes and outcomes[-1]['code']==code and
                     outcomes[-1]['mode']==mode and outcomes[-1]['result'] in ('deferred','skipped')):
                 reason='达到本关演习候选上限，先处理其他关卡' if limit_reached(stage_trials,candidate_cap) else '搜索范围内候选已检查完，未取得可正式执行的作业'
-                record(code,mode,'skipped',reason=reason);log(f'{code} {reason}')
+                record(code,mode,'skipped',reason=reason,
+                       skip_kind='candidate_limit' if limit_reached(stage_trials,candidate_cap) else 'no_candidates')
+                log(f'{code} {reason}')
             if cleared and not pending_only and not formal_limit_reached(ledger) and budget>0:
                 self.phase='scan'
                 self.nav.scan(prefix,incremental=True)
@@ -801,6 +830,10 @@ class Runner:
         if resume:
             old=previous.get('budget',{})
             ledger=resume_budget(old,settings());report=list(previous.get('groups',[]))
+            validate_stages(ledger)
+            if any(a['phase'] in ('formal_started','formal_reserved','mode_mismatch')
+                   for item in ledger.get('stages',{}).values() for a in item['attempts']):
+                raise StateIntegrityError('上次全目录正式作战尚未确认，禁止自动重发')
             latest={r['group']:r for r in report}
         ledger.setdefault('practice_count',0)
         ledger.setdefault('practice_limit',optional_limit(settings().get('max_practice_attempts_per_run')))

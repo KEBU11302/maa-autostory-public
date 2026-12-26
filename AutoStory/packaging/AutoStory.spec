@@ -7,7 +7,10 @@ datas=collect_data_files('rapidocr_onnxruntime')
 binaries=collect_dynamic_libs('onnxruntime')
 a=Analysis([str(project/'desktop.py')],pathex=[str(project),str(project.parent/'Python')],
     binaries=binaries,datas=datas,
-    hiddenimports=['desktop_ui','asst.asst','asst.utils'],
+    hiddenimports=['desktop_ui','asst.asst','asst.utils',
+                   'autostory.blackflow','autostory.blackflow_hp','autostory.blackflow_report',
+                   'autostory.blackflow_loop','autostory.blackflow_view',
+                   'autostory.duty','autostory.observer','autostory.ops','autostory.sami_loop'],
     excludes=['torch','torchvision','torchaudio','tensorflow','matplotlib','pandas','scipy','IPython','pytest','PyQt5','PyQt6','PySide2','PySide6'],
     noarchive=False)
 pyz=PYZ(a.pure)

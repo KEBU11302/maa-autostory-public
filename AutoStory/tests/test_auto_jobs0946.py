@@ -230,6 +230,8 @@ class WorkerWiringTests(unittest.TestCase):
                 self.device = device
                 self.vision = vision
                 self.core = None
+            def home(self):
+                self.returned_home = True
 
         def run_jobs(core, value, **kwargs):
             job_calls.append((core, value, kwargs))
@@ -263,6 +265,28 @@ class WorkerWiringTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(created[0].closed)
         self.assertEqual(ready[0]['allow_settlement'], False)
+
+    def test_event_after_award_respects_live_budget_and_preserves_summary(self):
+        config = auto_jobs.canonical_config({'push':'event','jobs':[
+            {'type':k,'enabled':k=='Award'} for k in auto_jobs.JOB_ORDER]})
+        jobs = dict(state='done',completed=['Award'],message='完成领奖')
+        with patch('autostory.rerun_event.require_open'), patch('autostory.active_event.pending_formals',return_value=[]), \
+                patch('autostory.controller.Runner'), patch('autostory.rerun_event.run_event',
+                return_value=dict(state='budget_exhausted',message='理智不足')) as event:
+            value,created,ready,calls=self.run_worker(jobs,config)
+        self.assertEqual(len(calls),1)
+        self.assertTrue(event.call_args.args[0].returned_home)
+        self.assertFalse(ready[0]['allow_settlement'])
+        self.assertEqual(value['state'],'budget_exhausted')
+        self.assertEqual(value['summary']['auto_jobs'],jobs)
+        self.assertTrue(created[0].closed)
+
+    def test_event_recovery_must_precede_any_reward_inputs(self):
+        with patch('autostory.rerun_event.require_open'), patch('autostory.active_event.pending_formals',return_value=[1]), \
+                patch('autostory.auto_jobs.load_config',return_value={'push':'event'}), patch('worker.DeviceLock') as lock:
+            with self.assertRaisesRegex(RuntimeError,'未核实'):
+                worker.execute(SimpleNamespace(action='auto-jobs'))
+            lock.assert_not_called()
 
     def test_auto_jobs_smart_push_reuses_resumable_campaign(self):
         config = auto_jobs.canonical_config({'jobs': [{'type': 'Award', 'enabled': True}], 'push': 'smart'})

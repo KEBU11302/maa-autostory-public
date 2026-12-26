@@ -17,6 +17,8 @@ from .startup import GAME, foreground
 
 ROUTE = (('DS', 'normal'), ('DS-EX', 'normal'), ('DS-EX', 'raid'))
 ZONES = {'DS': 'act56side_zone1', 'DS-EX': 'act56side_zone2'}
+RERUN_ZONES = {'UR': 'act47sre_zone1', 'UR-EX': 'act47sre_zone2'}
+RERUN_ROUTE = (('UR', 'normal'), ('UR-EX', 'normal'), ('UR-EX', 'raid'))
 CST = timezone(timedelta(hours=8))
 OPEN = datetime(2026, 12, 2, 7, tzinfo=CST)
 CLOSE = datetime(2026, 12, 16, 4, tzinfo=CST)
@@ -99,6 +101,8 @@ def enter_zone(nav, group):
 
 
 def campaign_path(group, mode):
+    if (group, mode) in RERUN_ROUTE:
+        return DATA/'events'/RERUN_ZONES[group]/mode/'run.json'
     if (group, mode) not in ROUTE:
         raise ValueError('活动分区或难度错误')
     return DATA/'events'/ZONES[group]/mode/'run.json'
@@ -123,8 +127,8 @@ def read_sanity(texts):
 
 def raid_priority(code):
     """Prefer the same stage's proven roster, still repeat the raid rehearsal."""
-    from .controller import candidate_priority
-    normal = read_json(campaign_path('DS-EX','normal'),{})
+    from .controller import pending_priority as candidate_priority
+    normal = read_json(campaign_path(code.rsplit('-',1)[0],'normal'),{})
     row = normal.get('results',{}).get(code)
     if not full_clear(row,code,'normal'):
         return candidate_priority
@@ -137,8 +141,31 @@ def raid_priority(code):
     return rank
 
 
-class InsufficientSanity(RuntimeError):
+class EventDeferred(RuntimeError):
+    def __init__(self, message, *, balance=None, code=None, mode=None):
+        super().__init__(message)
+        self.balance, self.code, self.mode = balance, code, mode
+
+
+class InsufficientSanity(EventDeferred):
     pass
+
+
+class NoSuitablePlan(EventDeferred):
+    pass
+
+
+def exhausted_safely(results,ledger,code,mode):
+    """A targeted search ended before any paid attempt. Never infer this from text."""
+    if not results or not isinstance(results[-1],dict):
+        return False
+    last=results[-1]
+    if (last.get('result')!='skipped' or last.get('skip_kind')!='no_candidates'
+            or (last.get('code'),last.get('mode'))!=(code,mode)):
+        return False
+    attempts=ledger.get('stages',{}).get(code+':'+mode,{}).get('attempts',[])
+    return all(a.get('phase')=='practice_failed' and a.get('recovered') is True
+               and 'sanity_reserved' not in a for a in attempts)
 
 
 def requirements(doc):
@@ -198,8 +225,58 @@ class RejectedSkills:
         return dict(doc, groups=groups) if changed else doc
 
 
+def carry_completed_losses(state, costs):
+    """Separate settled retries on already cleared maps from first-clear slots.
+
+    A paid loss still stops its run. On a later push a loss followed by a
+    verified clear must not consume another map's single first-clear slot.
+    Keep all attempt records and never release an unverified reservation.
+    """
+    ledger, mode = state['budget'], state['mode']
+    archived = ledger.get('settled_retries', {})
+    if not isinstance(archived,dict):
+        raise RuntimeError('活动重试记录格式错误')
+    slots = {}
+    for code, cost in costs.items():
+        if not full_clear(state.get('results',{}).get(code),code,mode):
+            continue
+        key = f'{code}:{mode}'
+        attempts = ledger.get('stages',{}).get(key,{}).get('attempts',[])
+        cleared = [j for j,a in enumerate(attempts)
+                   if a.get('phase')=='verified' and a.get('sanity_reserved')==cost
+                   and a.get('result')==('four_star' if mode=='raid' else 'three_star')]
+        if len(cleared)!=1:
+            continue
+        expected = 'BattleStartRaid' if mode=='raid' else 'BattleStartNormal'
+        for j,a in enumerate(attempts[:cleared[0]]):
+            event = a.get('start_event',{})
+            if (a.get('phase')!='formal_failed' or a.get('sanity_reserved')!=cost
+                    or 'sanity_released' in a or a.get('game_result')=='not_started'
+                    or not a.get('evidence') or a.get('start_task')!=expected
+                    or event.get('msg')!=20002 or event.get('details',{}).get('task')!=expected):
+                continue
+            slots[f'{key}:{j}'] = cost
+    if any(slots.get(k)!=v for k,v in archived.items()):
+        raise RuntimeError('活动重试记录与历史不一致')
+    new = {k:v for k,v in slots.items() if k not in archived}
+    if not new:
+        return
+    count = ledger['count']-len(new)
+    sanity = ledger['sanity']+sum(new.values())
+    done = [c for c in costs if full_clear(state['results'].get(c),c,mode)]
+    if count<len(done) or sanity>sum(v for c,v in costs.items() if c not in done):
+        raise RuntimeError('活动累计消耗与已通关记录不符')
+    ledger.update(count=count,sanity=sanity,settled_retries=slots)
+    log(f'已通关关卡的 {len(new)} 次历史失败单独记账，后续首通预算 {sanity} 理智')
+
+
 def push(nav, runner, group, mode, first, last):
-    require_open()
+    rerun = group in RERUN_ZONES
+    if rerun:
+        from .rerun_event import require_open as check_window
+    else:
+        check_window = require_open
+    check_window()
     state_file = campaign_path(group, mode)
     profile = catalogue()['profiles'][group]
     codes = profile['codes']
@@ -225,11 +302,15 @@ def push(nav, runner, group, mode, first, last):
     for item in ledger.get('stages', {}).values():
         if any(a['phase'] in ('formal_reserved', 'formal_started', 'mode_mismatch') for a in item['attempts']):
             raise RuntimeError('上次活动正式开战未核实，禁止自动重复')
+    if rerun:
+        carry_completed_losses(state,costs)
     box = read_json(DATA/'operators.json', {})
     if not box.get('done') or not box.get('own_opers'):
         raise RuntimeError('活动需要已完成的干员快照')
     runner.recover_previous_failures()
-    known = RejectedSkills(box)
+    known = RejectedSkills(box, DATA/'events/act47sre_stories/rejected-skills.json') if rerun else RejectedSkills(box)
+    previous_filter = getattr(runner, 'group_filter', None)
+    runner.group_filter = known.allowed_groups
     runner.event_filter, runner.event_rejection = known.reason, known.remember
     previous = getattr(runner, 'campaign_checkpoint', None)
     runner.campaign_checkpoint = save
@@ -237,10 +318,11 @@ def push(nav, runner, group, mode, first, last):
     try:
         for code in codes[first-1:last]:
             check_stop()
-            require_open()
+            check_window()
             assert_execution_unlocked()
             info = stage_info(code, mode)
-            if execution_blockers(info) or not info.get('active_only') or info['zone_id'] != ZONES[group]:
+            zones = RERUN_ZONES if rerun else ZONES
+            if execution_blockers(info) or not info.get('active_only') or info['zone_id'] != zones[group]:
                 raise RuntimeError(f'{code} 暂不支持')
             if full_clear(state['results'].get(code), code, mode):
                 continue
@@ -251,6 +333,9 @@ def push(nav, runner, group, mode, first, last):
             if code == 'DS-2':
                 nav.close_detail()
                 finish_story(nav, 'DS-ST-2', 'DS-2')
+            if code == 'UR-5':
+                nav.close_detail()
+                finish_story(nav, 'UR-ST-2', 'UR-5')
             log(f'核对限时活动 {code} {mode}，本区剩余预算 {ledger["sanity"]}')
             row = nav.find(code, max_swipes=6, mode=mode)
             if row.get('code') != code or row.get('mode') != mode or row.get('cost') != costs[code]:
@@ -261,17 +346,21 @@ def push(nav, runner, group, mode, first, last):
                 continue
             if row['state'] not in ('partial', 'uncleared'):
                 raise RuntimeError('未确认首通状态')
-            sanity = read_sanity(row['texts'])
-            if sanity is None:
+            sanity = row.get('sanity') if rerun else read_sanity(row['texts'])
+            if type(sanity) is not int or sanity < 0:
                 raise RuntimeError(f'{code} 理智读数不明确，保留详情')
             if sanity < costs[code]:
-                raise InsufficientSanity(f'{code} 需要 {costs[code]} 理智，现有 {sanity}。已保留断点，可补充后继续')
-            require_open()
+                raise InsufficientSanity(f'{code} 需要 {costs[code]} 理智，现有 {sanity}。已保留断点',
+                                         balance=sanity,code=code,mode=mode)
+            check_window()
             if mode == 'raid':
                 runner.event_rank = raid_priority(code)
             results = runner.run(group, box=box, budget_state=ledger, current_map=True,
-                                 pending_only=True, target=(code, mode))
+                                 pending_only=True, target=(code, mode), check_balance=rerun)
             write_json(state_file.parent/(code+'-attempts.json'), results)
+            if rerun and group=='UR-EX' and exhausted_safely(results,ledger,code,mode):
+                raise NoSuitablePlan(f'{code} 已无可用作业，保留断点',
+                                     balance=sanity,code=code,mode=mode)
             row = read_json(DATA/'progress.json')[code+':'+mode]
             if not full_clear(row, code, mode):
                 raise RuntimeError(f'{code} 尚未确认满星，保留进度')
@@ -286,13 +375,14 @@ def push(nav, runner, group, mode, first, last):
         raise
     finally:
         runner.event_filter = runner.event_rejection = runner.event_rank = None
+        runner.group_filter = previous_filter
         runner.campaign_checkpoint = previous
         save()
 
 
-def pending_formals():
+def pending_formals(route=ROUTE):
     entries = []
-    for group, mode in ROUTE:
+    for group, mode in route:
         file = campaign_path(group, mode)
         state = read_json(file, {})
         for key, item in state.get('budget',{}).get('stages',{}).items():
@@ -302,9 +392,9 @@ def pending_formals():
     return entries
 
 
-def verify_open_result(nav, runner):
+def verify_open_result(nav, runner, route=ROUTE):
     """Resume *only* a visible paid settlement with a matching start callback."""
-    entries = pending_formals()
+    entries = pending_formals() if route == ROUTE else pending_formals(route)
     if not entries:
         return
     if len(entries) != 1:
@@ -313,7 +403,7 @@ def verify_open_result(nav, runner):
     code = state['code']
     info = stage_info(code, mode)
     if (state['mode'] != mode or state['group'] != group or key != code+':'+mode
-            or info.get('zone_id') != ZONES[group]):
+            or info.get('zone_id') != (RERUN_ZONES if route == RERUN_ROUTE else ZONES)[group]):
         raise RuntimeError('正式开战凭据不完整，禁止重复执行')
     row = confirm_settlement(nav, runner, group, code, mode, info, a)
     state.update(at=now(),status='recovered',reason='')

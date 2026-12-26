@@ -30,6 +30,32 @@ def failure_screen(texts):
     return any(token in words for token in ('任务失败','行动失败','演习失败','MISSIONFAILED'))
 
 
+def empty_exercise_medals(image, texts, code):
+    """Three matching unlit emblems on a same-stage exercise results page."""
+    import cv2,numpy as np
+    from .navigation import header_matches
+    if (not isinstance(image,np.ndarray) or image.shape!=(720,1280,3)
+            or image.dtype!=np.uint8 or not code):
+        return False
+    words=''.join(t['text'].replace(' ','').upper() for t in texts)
+    if ('MISSIONRESULTS' not in words or '行动结束' not in words
+            or not header_matches(texts,code)):
+        return False
+    # The empty glyph is neutral grey. Require all three silhouettes at
+    # their normal spacing, not just a dark frame or a missing win match.
+    roi=image[289:352,69:276]
+    mask=cv2.inRange(roi,(84,84,84),(88,88,88))
+    first=mask[3:60,3:59]
+    for offset in (0,73,145):
+        glyph=mask[3:60,offset+3:offset+59]
+        if (not 680 <= cv2.countNonZero(glyph) <= 1000
+                or roi[3:60,offset+3:offset+59].max()>105):
+            return False
+        if offset and cv2.matchTemplate(mask[:,offset:offset+62],first,cv2.TM_CCOEFF_NORMED).max()<.86:
+            return False
+    return True
+
+
 def proxy_unlocked(image,texts,code):
     from .navigation import is_settlement,header_matches
     from .startup_controls import _unique
@@ -47,7 +73,7 @@ def story_action(texts,code):
     """Return the next step for a verified story caption, never a battle start."""
     import re
     from .campaign import stage_info
-    story=code in ('DS-ST-1','DS-ST-2','DS-ST-3')
+    story=code in ('DS-ST-1','DS-ST-2','DS-ST-3','UR-ST-1','UR-ST-2','UR-ST-3')
     if not story and not stage_info(code).get('active_only'):return
     top=''.join(str(i['text']).replace(' ','') for i in texts if 990<i['x']<1265 and 28<i['y']<76)
     if '跳过' not in top or '自动' not in top:return

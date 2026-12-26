@@ -1,0 +1,8 @@
+{
+  "webhook": {
+    "enabled": false,
+    "url": "",
+    "cooldown_minutes": 60,
+    "timeout_seconds": 8
+  }
+}

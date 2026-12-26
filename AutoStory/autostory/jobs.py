@@ -255,16 +255,18 @@ class JobStore:
             raise JobServiceUnavailable('作业网站返回无效数据，未重试；已保留检查点：'+str(exc)) from exc
         return obj['data']
 
-    def search(self,code,limit=None,mode='normal',accept=None,force=False,exclude_ids=()):
+    def search(self,code,limit=None,mode='normal',accept=None,force=False,exclude_ids=(),*,first_stage=None):
         from .job_search import complete_search
-        return complete_search(self,code,limit,mode,accept,force,exclude_ids)
+        return complete_search(self,code,limit,mode,accept,force,exclude_ids,first_stage=first_stage)
 
     def pending_candidates(self,code,mode,accept):
         """Use local previews as hints. Full documents still go through download()."""
-        from .job_sources import additional_jobs
+        from .job_sources import additional_jobs,ROOT
         code=_search_segment(code,'作业代码')
         if mode not in ('normal','raid'):raise ValueError('作业难度无效')
-        try:rows=read_json(self.cache/f'{code}-{mode}-search.json',[])
+        preview_path=self.cache/f'{code}-{mode}-search.json'
+        try:rows=read_json(preview_path,[])
+        except InterruptedError:raise
         except (ValueError,OSError):rows=[]
         imports,reports=additional_jobs(self.cache,code=code,catalog=self.catalog,imports_only=True)
         # A removed or edited local file must not be resurrected from the
@@ -284,7 +286,26 @@ class JobStore:
                     continue
             except (ValueError,KeyError,TypeError,AttributeError,IndexError):continue
             usable.append(row);seen.add(ident)
-        if not usable:return self.search(code,mode=mode,accept=accept)
+        config_path=ROOT/'job-sources.json'
+        refresh=read_json(config_path,{}).get('supplemental',{}).get('pending_refresh_seconds')
+        stale=False
+        if type(refresh) is int and refresh>0 and cached:
+            try:
+                stamp=preview_path.stat().st_mtime
+                stale=not 0<=time.time()-stamp<refresh or config_path.stat().st_mtime>stamp
+            except InterruptedError:raise
+            except OSError:stale=True
+        if not usable or stale:
+            info=catalogue()['stages'].get(code+':'+mode,{})
+            try:
+                if (info.get('active_only') or refresh) and info.get('stage_id'):
+                    return self.search(code,mode=mode,accept=accept,
+                                       first_stage=info['stage_id'].split('#')[0].removesuffix('_perm'))
+                return self.search(code,mode=mode,accept=accept)
+            except InterruptedError:raise
+            except (JobServiceUnavailable,OSError) as exc:
+                if not usable:raise
+                reports.append({'name':'在线刷新','complete':False,'errors':[{'error':str(exc)}]})
         self.last_search={'code':code,'mode':mode,'pages':0,'stop_reason':'local_previews',
                           'exhausted':False,'complete':False,'eligible':len(usable),'sources':reports}
         return usable

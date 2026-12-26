@@ -7,7 +7,7 @@ import math
 import re
 import time
 
-from .common import DATA, check_stop, log, now, settings, write_json
+from .common import DATA, DeviceUnavailableError, check_stop, log, now, settings, write_json
 from .home_observation import navigation_regions,navigation_texts
 from .startup_screens import classify
 from . import workflow
@@ -35,7 +35,21 @@ def _focused_package(text):
 
 
 def foreground(device):
-    raw=device.raw('-s',device.serial,'shell','dumpsys','window','displays',timeout=5)
+    # A closed ADB stream can drop the first query after a long idle period.
+    # Replay only this read, never the caller's input or the whole task.
+    serial = device.serial
+    query = ('-s',serial,'shell','dumpsys','window','displays')
+    try:
+        raw = device.raw(*query,timeout=5)
+    except DeviceUnavailableError as exc:
+        if getattr(exc,'adb_stderr',None) != 'error: closed':
+            raise
+        _pause(.25)
+        if device.serial != serial or not device.ready(timeout=4) or device.serial != serial:
+            raise
+        check_stop()
+        log('前台查询连接短暂关闭，已确认原模拟器在线，重读一次窗口状态')
+        raw = device.raw(*query,timeout=5)
     return _focused_package(raw.decode('utf-8','replace'))
 
 

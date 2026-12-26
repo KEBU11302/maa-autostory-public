@@ -8,25 +8,60 @@ def canonical(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,s
 def sha(value):return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
-def public_get(url):
+def public_get(url,timeout=25):
     parsed=urllib.parse.urlsplit(url)
     if parsed.scheme!='https' or not parsed.netloc or parsed.username or parsed.password:
         raise ValueError('作业源必须使用不含凭据的HTTPS地址')
     check_stop()
     req=urllib.request.Request(url,headers={'User-Agent':'MAA-AutoStory/0.9.21'})
-    with urllib.request.urlopen(req,timeout=25) as response:data=response.read(4_000_001)
+    with urllib.request.urlopen(req,timeout=timeout) as response:data=response.read(4_000_001)
     check_stop()
     if len(data)>4_000_000:raise ValueError('作业源响应过大，未标记检索完成')
     return json.loads(data)
 
 
-def cached_public(url,cache,ttl=3600):
+def cached_public(url,cache,ttl=3600,*,timeout=25):
     path=cache/'source-cache'/(sha(url)+'.json')
     try:old=read_json(path,{})
+    except InterruptedError:raise
     except (ValueError,OSError):old={}
+    if not isinstance(old,dict):old={}
     at=old.get('at')
-    if type(at) in (int,float) and 0<=time.time()-at<ttl and old.get('url')==url:return old['data']
-    value=public_get(url);write_json(path,{'at':time.time(),'url':url,'data':value});return value
+    if type(at) in (int,float) and 0<=time.time()-at<ttl and old.get('url')==url and 'data' in old:return old['data']
+    value=public_get(url,timeout=timeout);write_json(path,{'at':time.time(),'url':url,'data':value});return value
+
+
+def _select_ids(snapshot,source,catalog,code):
+    """An assignment snapshot is an index of PRTS IDs, never a battle script."""
+    if not isinstance(snapshot,dict) or not isinstance(snapshot.get('assignments'),list):
+        raise ValueError('作者作业索引格式无效')
+    rows=snapshot['assignments']
+    if snapshot.get('total')!=len(rows) or not rows or snapshot.get('uploader')!=source['uploader']:
+        raise ValueError('作者作业索引的作者或条数不匹配')
+    ids=set()
+    for row in rows:
+        if (not isinstance(row,dict) or type(row.get('id')) is not int or row['id']<=0
+                or not isinstance(row.get('stageName'),str)):
+            raise ValueError('作者作业索引含有无效编号或地图')
+        if catalog.code(row['stageName'])==code:ids.add(row['id'])
+    return ids,len(rows)
+
+
+def assignment_ids(source,cache,catalog,code,report,force=False):
+    try:
+        snapshot=cached_public(source['url'],cache,0 if force else 86400,timeout=7)
+        return _select_ids(snapshot,source,catalog,code)
+    except InterruptedError:raise
+    except Exception as exc:
+        if not source.get('fallback'):raise
+        report['errors'].append({'error':str(exc)})
+    path=(ROOT/source['fallback']).resolve()
+    if not path.is_relative_to((ROOT/'data').resolve()):raise ValueError('作者索引必须位于data目录')
+    fallback=read_json(path,{})
+    fallback['assignments']=[{'stageName':stage,'id':ident}
+                             for stage,ids in fallback['stages'].items() for ident in ids]
+    report.update(revision_mode='bundled_snapshot',generated_at=fallback['generatedAt'])
+    return _select_ids(fallback,source,catalog,code)
 
 
 def documents(value):
@@ -97,7 +132,8 @@ def additional_jobs(cache,force=False,code=None,catalog=None,*,imports_only=Fals
             except (ValueError,OSError) as exc:report['errors'].append({'path':str(path),'error':str(exc)})
         report['complete']=not report['errors'];reports.append(report)
     if imports_only:return result,reports
-    for source in config.get('github_repositories',[]):
+    extra=config.get('supplemental',{})
+    for source in config.get('github_repositories',[])+extra.get('github_repositories',[]):
         if source.get('enabled',True) is not True:continue
         report={'name':source.get('name',source.get('repository','GitHub')),'complete':False,'files':0,'jobs':0,'errors':[]}
         try:
@@ -122,10 +158,13 @@ def additional_jobs(cache,force=False,code=None,catalog=None,*,imports_only=Fals
                 if item.get('type')!='blob' or not path.lower().endswith('.json'):continue
                 if prefix and not path.startswith(prefix+'/'):continue
                 if code and item.get('code_hint') and item['code_hint']!=code:continue
+                if code and catalog and item.get('stage_hint') and catalog.code(item['stage_hint'])!=code:continue
                 url=f'https://raw.githubusercontent.com/{repo}/{commit}/'+urllib.parse.quote(path,safe='/')
                 report['files']+=1
                 try:
-                    value=cached_public(url,cache,365*86400)
+                    value=cached_public(url,cache,0 if force else 365*86400)
+                    if item.get('document_sha256') and sha(value)!=item['document_sha256']:
+                        raise ValueError('固定版本作业与本地索引摘要不一致')
                     if item.get('sha'):report.setdefault('manifest_kind','git-tree')
                     report['jobs']+=add(value,{'name':report['name'],'url':url,'repository':repo,'revision':commit,'path':path})
                 except InterruptedError:raise
@@ -142,13 +181,16 @@ def additional_jobs(cache,force=False,code=None,catalog=None,*,imports_only=Fals
         except InterruptedError:raise
         except Exception as exc:report['errors'].append({'error':str(exc)})
         reports.append(report)
-    for source in config.get('json_archives',[]):
-        if source.get('enabled',True) is not True:continue
+    covered=set()
+    for source in extra.get('json_archives',[])+config.get('json_archives',[]):
+        if source.get('enabled',True) is not True or source.get('sha256') in covered:continue
         report={'name':source.get('name','JSON归档'),'url':source.get('url'),'complete':False,'jobs':0,'errors':[],
                 'revision_mode':'pinned_snapshot','sha256':source.get('sha256')}
         try:
             docs=archive_documents(source,cache,force);report['total_documents']=len(docs)
             report['jobs']=add(docs,{'name':report['name'],'url':source['url'],'sha256':source['sha256']})
+            # Only a successfully verified superset can replace the old ZIPs.
+            if docs:covered.update(source.get('supersedes_sha256',[]))
             report['complete']=True
         except InterruptedError:raise
         except Exception as exc:report['errors'].append({'error':str(exc)})

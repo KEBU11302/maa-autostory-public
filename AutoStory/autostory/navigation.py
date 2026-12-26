@@ -63,6 +63,19 @@ def header_matches(texts,code):
         if line==code:return True
     return False
 
+def zoomed_price(vision, image):
+    """Read only a signed price on the black strip below the operation button."""
+    if image.shape[:2] != (720, 1280):
+        return []
+    crop = cv2.resize(image[660:714,1132:1258], None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+    hits = [r for r in vision.texts(crop) if 250 < r['x'] < 380 and 77 < r['y'] < 153
+            and re.search(r'\d', r['text'])]
+    if len(hits) != 1 or hits[0].get('score',0) < .95:
+        return []
+    m = re.fullmatch(r'-([1-9]\d?)', norm(hits[0]['text']))
+    return [int(m[1])] if m else []
+
+
 def classify_stars(image,layout='standard'):
     """Only positive cyan medal evidence is classified. Zero cyan is NOT uncleared."""
     crop=image[608:678,78:282] if layout=='sn' else image[78:155,1008:1220]
@@ -608,6 +621,8 @@ class Navigator:
         state,stars,components=classify_stars(im,layout)
         if mode=='raid':state,stars=classify_raid(im,t)
         costs=[int(norm(x['text'])[1:]) for x in t if x['x']>1080 and x['y']>(650 if layout=='sn' else 675) and re.fullmatch(r'-\d+',norm(x['text']))]
+        if not costs and layout=='standard' and stage_info(code,mode).get('cost',0):
+            costs=zoomed_price(self.v,im)
         cost=costs[0] if len(costs)==1 else stage_info(code,mode).get('cost',self.catalog.costs.get(code))
         # A verified first-clear reward label plus no earned medals is positive uncleared evidence.
         reward_words=' '.join(x['text'] for x in t if x['x']>850 and x['y']>430)

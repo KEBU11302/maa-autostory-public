@@ -157,6 +157,47 @@ class CorePollingTests(unittest.TestCase):
 
 
 class ForegroundTests(unittest.TestCase):
+    def dropped(self, text='error: closed'):
+        error = startup.DeviceUnavailableError(text)
+        error.adb_stderr = text
+        return error
+
+    def test_closed_read_only_retries_same_serial_once(self):
+        dev = Mock(serial='local')
+        dev.raw.side_effect = [self.dropped(), b'mCurrentFocus=x com.hypergryph.arknights/.Game']
+        with patch.object(startup,'_pause'), patch.object(startup,'check_stop'), patch.object(startup,'log'):
+            self.assertEqual(startup.foreground(dev),startup.GAME)
+        self.assertEqual(dev.raw.call_count,2)
+        dev.ready.assert_called_once_with(timeout=4)
+        for args in dev.raw.call_args_list:
+            self.assertEqual(args.args,('-s','local','shell','dumpsys','window','displays'))
+
+    def test_query_does_not_replay_on_other_error_offline_or_serial_change(self):
+        for text,online,changed in [('unauthorized',True,False),('error: closed',False,False),
+                                    ('error: closed',True,True)]:
+            dev = Mock(serial='local')
+            dev.raw.side_effect = self.dropped(text)
+            def probe(timeout):
+                if changed:
+                    dev.serial='other'
+                return online
+            dev.ready.side_effect = probe
+            with patch.object(startup,'_pause'),self.assertRaises(startup.DeviceUnavailableError):
+                startup.foreground(dev)
+            self.assertEqual(dev.raw.call_count,1)
+            if text!='error: closed':
+                dev.ready.assert_not_called()
+
+    def test_retry_propagates_second_failure_or_stop(self):
+        for stopped in (False,True):
+            dev=Mock(serial='local')
+            dev.raw.side_effect=self.dropped()
+            with patch.object(startup,'_pause'),patch.object(startup,'log'), \
+                    patch.object(startup,'check_stop',side_effect=InterruptedError if stopped else None), \
+                    self.assertRaises(InterruptedError if stopped else startup.DeviceUnavailableError):
+                startup.foreground(dev)
+            self.assertEqual(dev.raw.call_count,1 if stopped else 2)
+
     def test_mumu_multiple_stale_displays_use_only_current_focus(self):
         dump='''mCurrentFocus=null
         mFocusedApp=ActivityRecord{u0 app.lawnchair/.LawnchairLauncher}

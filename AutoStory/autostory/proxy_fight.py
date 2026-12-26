@@ -52,19 +52,80 @@ def build_params(stage,times,client_type='Official'):
         raise ValueError(f'客户端类型无效：{client_type!r}')
     return {'stage':stage,'medicine':0,'stone':0,'times':times,'series':1,
             'use_sanity_potion':False,'add_trust':False,'client_type':client_type,
-            'report_to_penguin':False,'drops':{}}
+            'report_to_penguin':False,'report_to_yituliu':False,'drops':{}}
+
+
+def verify_runs(events,stage,times,*,final=True):
+    """series=1 时，以 MAA 的场次计数为界，每场最多认一次同关三星。"""
+    current=None
+    started=set()
+    verified=set()
+    totals={}
+    issues=[]
+    task_id=None
+    for event in events:
+        if (not isinstance(event,dict) or event.get('msg')!=20003
+                or event.get('taskchain')!='Fight'):
+            continue
+        what=event.get('what')
+        if what not in ('FightTimes','StageDrops'):
+            continue
+        details=event.get('details')
+        if task_id is None:
+            task_id=event.get('taskid')
+        if task_id is None or event.get('taskid')!=task_id or not isinstance(details,dict):
+            issues.append('任务编号或回调内容异常')
+            current=None
+            continue
+        if what=='FightTimes':
+            index=details.get('times_finished')
+            current=None
+            if type(index) is not int or not 0<=index<=times:
+                issues.append('场次计数异常')
+            elif details.get('finished') is True:
+                if index!=times:
+                    issues.append('核心提前结束')
+            elif index!=len(started) or index==times or details.get('series')!=1:
+                issues.append('场次不连续或连战设置异常')
+            elif index!=len(verified):
+                issues.append('上一场结算未核实')
+            else:
+                current=index
+                started.add(index)
+            continue
+        target=details.get('stage')
+        if current is None:
+            issues.append('重复或缺少场次的结算')
+        elif not isinstance(target,dict) or target.get('stageCode')!=stage:
+            issues.append('结算关卡不匹配')
+        elif details.get('stars')!=3:
+            issues.append('未确认三星')
+        else:
+            verified.add(current)
+            drops=details.get('drops')
+            for item in drops if isinstance(drops,list) else ():
+                if not isinstance(item,dict):
+                    continue
+                name=item.get('itemName')
+                qty=item.get('quantity')
+                if isinstance(name,str) and name and type(qty) is int and qty>0:
+                    totals[name]=totals.get(name,0)+qty
+        current=None
+    if final and len(verified)<times:
+        issues.append('缺少同关三星结算')
+    return {'stage':stage,'requested':times,'verified':len(verified),
+            'drops':totals,'issues':list(dict.fromkeys(issues))}
 
 
 def _record(path,record):
     write_json(path,record)
 
 
-def run_proxy(core,stage,times,client_type='Official',*,progress=None,result_path=None):
+def run_proxy(core,stage,times,client_type='Official',*,progress=None,result_path=None,event_nav=None):
     """执行一次代理作战并把本任务事件写入 runtime/proxy-fight-results.json。
 
-    ``core.run`` 只在收到本任务完成回调后才返回，因此“无异常返回”就是
-    “已收到完成”；异常路径保留 error 记录后继续抛出。progress 可注入，
-    便于测试读写分离。
+    status 记录核心任务状态，state 记录逐场核验结果。活动导航须先验证
+    目标详情，才可让 MAA 在当前关卡启动。异常时保留证据并继续抛出。
     """
     if progress is None:progress=load_progress()
     validate_request(stage,MODE,times,progress)
@@ -80,16 +141,38 @@ def run_proxy(core,stage,times,client_type='Official',*,progress=None,result_pat
         if not isinstance(event,dict):
             return
         events.append(event)
-        if len(events)==1 or time.monotonic()-last>=1:
+        evidence=event.get('what') in ('FightTimes','StageDrops')
+        if evidence:
+            summary=verify_runs(events,stage,times,final=False)
+            record['summary']=summary
+            # The core stops MAA if the hook raises. Never enqueue a retry.
+            details=event.get('details')
+            ended=isinstance(details,dict) and details.get('finished') is True
+            if summary['issues'] and not ended:
+                raise RuntimeError(f'{stage} 代理核验中止，'+'、'.join(summary['issues']))
+        if evidence or len(events)==1 or time.monotonic()-last>=1:
             record.update(status='running',at=now());_record(path,record)
             last=time.monotonic()
     try:
+        if event_nav is not None:
+            from .rerun_event import prepare_proxy
+            if event_nav.d is not core.device:
+                raise ValueError('导航和代理设备不一致')
+            record['detail']=prepare_proxy(event_nav,stage,times)
+            params['stage']=''
+            _record(path,record)
         core.run('Fight',params,timeout=timeout_for(times),event_hook=on_event)
     except Exception as error:
-        record.update(status='error',at=now(),events=events,
+        record.update(status='error',state='error',at=now(),events=events,
+                      summary=verify_runs(events,stage,times),
                       error=f'{type(error).__name__}: {error}')
         _record(path,record)
         raise
-    record.update(status='done',at=now(),events=events)
+    summary=verify_runs(events,stage,times)
+    state='partial' if summary['issues'] else 'done'
+    message=(f'代理作战完成：{stage} ×{times}' if state=='done' else
+             f'代理作战 {stage} 已确认三星 {summary["verified"]}/{times}，'
+             + '、'.join(summary['issues'])+'，未自动重试')
+    record.update(status='done',state=state,summary=summary,message=message,at=now(),events=events)
     _record(path,record)
     return record

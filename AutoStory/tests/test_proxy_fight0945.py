@@ -127,7 +127,7 @@ class ExecutionTests(TempRuntimeMixin,unittest.TestCase):
         self.assertEqual(call['params'],{
             'stage':'DV-1','medicine':0,'stone':0,'times':3,'series':1,
             'use_sanity_potion':False,'add_trust':False,'client_type':'Official',
-            'report_to_penguin':False,'drops':{}})
+            'report_to_penguin':False,'report_to_yituliu':False,'drops':{}})
 
         saved=json.loads(self.result.read_text(encoding='utf-8'))
         self.assertEqual(saved['status'],'done')
@@ -136,6 +136,8 @@ class ExecutionTests(TempRuntimeMixin,unittest.TestCase):
         self.assertTrue(saved['at'])
         self.assertEqual(saved['events'],events)
         self.assertEqual(record['status'],'done')
+        self.assertEqual(record['state'],'partial')
+        self.assertEqual(record['summary']['verified'],0)
 
         # 进度、活动与尝试记录在成功路径上逐字节、逐 mtime 不变；只新增结果文件。
         self.assertEqual(self.snapshot(),before)
@@ -230,7 +232,7 @@ class WorkerServerArgTests(unittest.TestCase):
                     action,{'mode':'raid','times':99}),[])
                 self.assertEqual(self.server.parse_action_request(
                     {'action':action,'chapter':'DV','mode':'raid','times':99}),
-                    (action,{'run-event':'DS','run-backlog':'ALL'}.get(action,'DV'),[]))
+                    (action,{'run-event':'UR','run-backlog':'ALL'}.get(action,'DV'),[]))
 
     def test_unknown_actions_are_still_rejected(self):
         for action in ('nope','',None,7,['fight']):
@@ -316,7 +318,9 @@ class WorkerExecuteTests(TempRuntimeMixin,unittest.TestCase):
         self.assertEqual(params['client_type'],'Official')
         self.assertEqual(calls[0]['timeout'],1200)
         self.assertEqual(result['status'],'done')
-        self.assertEqual(result['message'],'代理作战完成：DV-1 ×2')
+        # Only the task-end callback is supplied. It does not prove two clears.
+        self.assertEqual(result['state'],'partial')
+        self.assertIn('已确认三星 0/2',result['message'])
         self.assertEqual(updates,[(('proxy',),{'chapter':'DV-1','code':'DV-1',
                                                 'mode':'normal','message':'代理作战 DV-1 ×2'})])
         self.assertEqual(len(ready),1,'a valid fight must call ensure_ready exactly once')

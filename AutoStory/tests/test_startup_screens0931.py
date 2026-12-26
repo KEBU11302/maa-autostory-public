@@ -324,6 +324,14 @@ class UpdateConfirmTests(unittest.TestCase):
 
 
 class BattleTests(unittest.TestCase):
+    def test_event_deadline_is_not_a_battle_result(self):
+        deadline = ocr("作战结束时间", 0.99, 1219, 682)
+        menu = [ocr("未许之地"), ocr("浮空舱检修单"), deadline]
+        self.assertNotEqual(classify(menu)["state"], "settlement")
+        self.assertEqual(classify(menu + [ocr("行动结束")])["state"], "settlement")
+        self.assertEqual(classify([ocr("作战结束")])["state"], "settlement")
+        self.assertEqual(classify([ocr("作战结束时间", 0.99, 120, 200)])["state"], "settlement")
+
     def test_paused_battle_overrides_verified_page(self):
         result = classify(
             [ocr("放弃行动"), ocr("继续行动")], page="home"

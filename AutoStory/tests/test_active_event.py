@@ -13,13 +13,52 @@ from autostory.event_tutorial import battle_state, cards_visible, fixed_squad
 from autostory.recovery import story_action
 
 
+class EventRetryAccountingTests(unittest.TestCase):
+    def setUp(self):
+        self.failed=dict(phase='formal_failed',sanity_reserved=15,start_task='BattleStartRaid',
+                         start_event=dict(msg=20002,details=dict(task='BattleStartRaid')),evidence='settlement')
+        self.attempts=[self.failed,dict(phase='verified',sanity_reserved=15,result='four_star')]
+        self.ledger=dict(count=2,sanity=5,stages={'EX-1:raid':dict(attempts=self.attempts)})
+        self.state=dict(mode='raid',results={'EX-1':dict(code='EX-1',mode='raid',state='cleared',stars=4)},
+                        budget=self.ledger)
+        self.costs={'EX-1':15,'EX-2':20}
+        mock=patch.object(event,'log')
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def test_completed_loss_is_separate_once(self):
+        for _ in range(2):
+            event.carry_completed_losses(self.state,self.costs)
+            self.assertEqual((self.ledger['count'],self.ledger['sanity']),(1,20))
+            self.assertEqual(len(self.attempts),2)
+            self.assertEqual(self.ledger['settled_retries'],{'EX-1:raid:0':15})
+
+    def test_not_started_unconfirmed_wrong_mode_and_released_never_credited(self):
+        for change in [dict(game_result='not_started'),dict(sanity_released=15),
+                       dict(start_task='BattleStartNormal'),dict(phase='formal_started'),
+                       dict(start_event={}),dict(sanity_reserved=12)]:
+            self.attempts[0]=dict(self.failed,**change)
+            event.carry_completed_losses(self.state,self.costs)
+            self.assertEqual((self.ledger['count'],self.ledger['sanity']),(2,5))
+
+    def test_no_retry_without_a_later_verified_clear(self):
+        self.attempts.reverse()
+        event.carry_completed_losses(self.state,self.costs)
+        self.assertEqual(self.ledger['sanity'],5)
+
+    def test_overcredit_is_blocked(self):
+        self.ledger['sanity']=20
+        with self.assertRaises(RuntimeError):
+            event.carry_completed_losses(self.state,self.costs)
+
+
 def label(text, x, y):
     return dict(text=text, x=x, y=y, score=.99)
 
 
 class EventRecognition(unittest.TestCase):
     def test_event_action_is_dedicated(self):
-        self.assertEqual(('run-event', 'DS', []), server.parse_action_request(
+        self.assertEqual(('run-event', 'UR', []), server.parse_action_request(
             dict(action='run-event', chapter='5', times=37, mode='raid')))
         self.assertEqual(worker.build_parser().parse_args(['run-event']).action,'run-event')
 

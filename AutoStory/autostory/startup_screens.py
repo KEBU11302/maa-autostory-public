@@ -702,6 +702,17 @@ def classify(texts: Any, foreground: Any, page: Any = None) -> dict[str, Any]:
     title_menu=(package==GAME_PACKAGE and len(starts)==1 and _has_exact(entries,('ARKNIGHTS',)))
     attention_entries=tuple(entry for entry in entries if not (
         title_menu and entry.compact in ('扫码登录','账号管理') and 450<entry.x<850 and 620<entry.y<715))
+    # 停机坪 is a stage name. Only exclude that exact title on the UR-7
+    # detail panel. A separate maintenance or connection warning still wins.
+    if (package==GAME_PACKAGE
+            and any(e.upper in ('OPERATIONUR7','UR7') and e.score>=.8
+                    and 845<e.x<1020 and 72<e.y<115 for e in entries)
+            and any(e.compact=='代理指挥' and e.score>=.9
+                    and 1040<e.x<1260 and 550<e.y<625 for e in entries)
+            and any(e.compact=='开始行动' and e.score>=.9
+                    and 1040<e.x<1260 and 625<e.y<695 for e in entries)):
+        attention_entries=tuple(e for e in attention_entries if not (
+            e.compact=='停机坪' and e.score>=.9 and 840<e.x<1015 and 115<e.y<155))
     attention = _attention_reason(attention_entries, check_currency=package==GAME_PACKAGE)
     if attention:
         return _result("attention", attention)
@@ -713,7 +724,12 @@ def classify(texts: Any, foreground: Any, page: Any = None) -> dict[str, Any]:
     if battle:
         return _result("battle", battle)
 
-    settlement = _has_phrase(entries, _BATTLE_SETTLEMENT)
+    # The activity menu has a deadline caption at bottom right. Only
+    # discard that caption, so other visible result markers still win.
+    result_entries = tuple(entry for entry in entries if not (
+        entry.compact == "作战结束时间" and entry.x > 1050 and entry.y > 630
+    ))
+    settlement = _has_phrase(result_entries, _BATTLE_SETTLEMENT)
     if settlement:
         return _result("settlement", f"检测到结算界面（{settlement}），交由已有结算证据核验")
 

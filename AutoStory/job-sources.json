@@ -11,6 +11,49 @@
   "json_urls": [],
   "local_dirs": [],
   "prts_sets": [],
+  "supplemental": {
+    "pending_refresh_seconds": 21600,
+    "prts_indexes": [
+      {
+        "name": "萨拉托加作业索引",
+        "uploader": "萨拉托加",
+        "url": "https://raw.githubusercontent.com/AnnAngela/maa-job-training-list/HEAD/data/assignments.snapshot.json",
+        "enabled": true,
+        "fallback": "data/job-source-author.json"
+      }
+    ],
+    "github_repositories": [
+      {
+        "name": "Arknights Agent Bridge",
+        "repository": "mc-dl/arknights-agent-bridge",
+        "ref": "a741c28756e496f31057afb944071f548aac8790",
+        "path": "data/copilot",
+        "manifest": "data/job-source-bridge.json",
+        "enabled": true
+      },
+      {
+        "name": "MAA Copilot Playbook",
+        "repository": "FaFaChanAreActing/maa-copilot-playbook",
+        "ref": "cdaae3db6349a00b3c2bdcf3a28b2de203b1b861",
+        "path": "examples",
+        "manifest": "data/job-source-playbook.json",
+        "enabled": true
+      }
+    ],
+    "json_archives": [
+      {
+        "name": "ntgmc 历史全量归档",
+        "url": "https://raw.githubusercontent.com/ntgmc/maa-s-homework/fb069e0a96aa0af87fb0b8bfb644ba7152661294/%E3%80%90%E4%B8%8B%E8%BD%BD%E7%9C%8B%E8%BF%99%E9%87%8C%E3%80%91%E5%90%88%E9%9B%86%E4%B8%8B%E8%BD%BD/ALL-2025-11-22-05-20-49.zip",
+        "sha256": "6bb4c34b222c52b04feaf67e4a1556fedcad51ee7b57ccd4fe23d6bc5b72378e",
+        "supersedes_sha256": [
+          "e533b83b552586c684e6f6dd82eea144ea3ac9749c9c18cef228eb6b5df85f9a",
+          "5da1e55ba848f46ea82320e2569b47a8e97c918e01118952057e0c703ff23dd1",
+          "fe7f8a283399d8d92678e1a09be0f6e9871780166e54a03f259cbd67da25f11e"
+        ],
+        "enabled": true
+      }
+    ]
+  },
   "json_archives": [
     {
       "name": "ntgmc历史归档·主线",

@@ -229,12 +229,14 @@ def main(argv=None):
     group.add_argument('--server',action='store_true')
     group.add_argument('--worker',action='store_true')
     group.add_argument('--headless',action='store_true')
+    group.add_argument('--ops',nargs='?',const='write',choices=('write','check'),
+                       help='写入自动推图助手值班台状态页（不启动界面、不操作模拟器）')
     group.add_argument('--self-test',type=Path,metavar='REPORT_JSON')
     group.add_argument('--smoke-ui',type=Path,metavar='REPORT_JSON')
     args,remaining=parser.parse_known_args(argv)
     if args.root:os.environ['AUTOSTORY_ROOT']=str(args.root.resolve())
     from autostory.common import ROOT,DATA,settings,write_json,now
-    mode='server' if args.server else 'worker' if args.worker else 'desktop'
+    mode='server' if args.server else 'worker' if args.worker else 'ops' if args.ops else 'desktop'
     for stream in ('stdout','stderr'):
         if getattr(sys,stream) is None:setattr(sys,stream,(DATA/f'packaged-{mode}.log').open('a',encoding='utf-8',buffering=1))
     if sys.stdin is None:sys.stdin=open(os.devnull,'r')
@@ -243,6 +245,13 @@ def main(argv=None):
             import worker
             sys.argv=[sys.executable,*remaining];return worker.main()
         if remaining:raise ValueError('未知启动参数：'+' '.join(remaining))
+        if args.ops:
+            from autostory import ops
+            snapshot=ops.write_report(root=ROOT,data=DATA)
+            if args.ops=='check':
+                print(ops.format_text(snapshot))
+                return 1 if snapshot['alerts'] else 0
+            return 0
         if args.server:
             import server
             server.serve();return 0

@@ -30,9 +30,11 @@ JOB_DESCRIPTIONS = {
     'Mall': '购买招聘许可，保留家具/碳/加急许可，并访问好友；不改理智。',
     'Recruit': '按 3/4 星策略自动公招；会消耗招聘许可，默认关闭。',
 }
-PUSH_MODES = ('none', 'smart', 'resume', 'new')
+PUSH_MODES = ('none', 'smart', 'resume', 'new', 'event', 'backlog')
 PUSH_LABELS = {
     'none': '只做自动作业',
+    'event': '作业后接着打未许之地·复刻',
+    'backlog': '作业后补打已发现的旧关',
     'smart': '作业后智能推图（可续跑则续跑）',
     'resume': '作业后继续上轮全目录',
     'new': '作业后开始新一轮全目录推图',

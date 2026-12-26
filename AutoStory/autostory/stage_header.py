@@ -10,7 +10,10 @@ def contrast_header(vision,image,code,mode='normal'):
     # the smaller caption into OFERATIONIS-EX-1; retained real raid pixels verify
     # this bounded extension. Do not extend it to longer/unknown side-story IDs.
     is_city_code=bool(re.fullmatch(r'IS-(?:EX-[1-8]|S-[1-5])',code))
-    if (len(code)>5 and not is_city_code) or code.startswith('SN-'):return []
+    # UR-EX uses the same width. A trailing decoration beside the raid ID
+    # can make OCR merge the small caption, code and punctuation.
+    is_ur_ex=bool(re.fullmatch(r'UR-EX-[1-8]',code))
+    if (len(code)>5 and not (is_city_code or is_ur_ex)) or code.startswith('SN-'):return []
     if mode not in ('normal','raid'):return []
     # The raid banner shifts the whole code left. Do not try both positions:
     # a crop ending halfway through a normal ID could invent a shorter ID.
@@ -27,4 +30,9 @@ def contrast_header(vision,image,code,mode='normal'):
     # upscale washed out the thin digit that the mask had just recovered.
     scaled=cv2.resize(padded,None,fx=4,fy=4,interpolation=cv2.INTER_NEAREST)
     image=cv2.cvtColor(scaled,cv2.COLOR_GRAY2BGR)
-    return [t for t in vision.texts(image) if t.get('score',0)>=.85]
+    tokens=vision.texts(image)
+    if is_ur_ex:
+        if (len(tokens)!=1 or tokens[0].get('score',0)<.90
+                or not re.fullmatch(r"UR-EX-[1-8]'?",tokens[0]['text'])):
+            return []
+    return [t for t in tokens if t.get('score',0)>=.85]

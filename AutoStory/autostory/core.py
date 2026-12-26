@@ -23,7 +23,7 @@ class CoreTaskError(RuntimeError):
         self.task=task;self.task_id=task_id;self.events=copy.deepcopy(events)
 
 class Core:
-    def __init__(self, device, *, overlay=None, user_dir=None):
+    def __init__(self, device, *, overlay=None, user_dir=None, native_home=None):
         self.device=device
         from .resource_preflight import ensure_resources
         check_stop();assert_gui_idle()
@@ -37,8 +37,11 @@ class Core:
         self.runtime.mkdir(parents=True,exist_ok=True)
         if hasattr(os,'add_dll_directory'):self.dll_dir=os.add_dll_directory(str(MAA))
         options = {'incremental_path': overlay} if overlay is not None else {}
-        if not Asst.load(path=MAA,user_dir=self.runtime,**options):raise RuntimeError('MAA 核心资源加载失败')
+        if not Asst.load(path=native_home or MAA,user_dir=self.runtime,**options):raise RuntimeError('MAA 核心资源加载失败')
         self.asst=Asst(self.cb)
+        if native_home is not None:
+            from .sami_native import verify_loaded
+            write_json(self.runtime/'native.json',verify_loaded(Asst,self.asst,native_home))
         self.asst.set_instance_option(InstanceOptionType.touch_type,'maatouch')
         self.asst.set_instance_option(InstanceOptionType.kill_on_adb_exit,'0')
         self.asst.set_instance_option(InstanceOptionType.deployment_with_pause,'1')
@@ -152,4 +155,3 @@ class Core:
     def close(self):
         if getattr(self,'asst',None):
             self.asst.stop()
-

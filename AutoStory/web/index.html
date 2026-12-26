@@ -660,6 +660,8 @@ body{background:var(--bg)}
             <label class="field-label" for="autoPushMode">完成后</label>
             <span class="select-wrap"><select id="autoPushMode" aria-label="自动作业后推图方式">
               <option value="none">只做自动作业</option>
+              <option value="event">接着打未许之地·复刻</option>
+              <option value="backlog">补打已发现的旧关</option>
               <option value="smart">智能推图（可续跑则续跑）</option>
               <option value="resume">继续上轮全目录</option>
               <option value="new">开始新一轮全目录推图</option>
@@ -706,7 +708,7 @@ body{background:var(--bg)}
             <div class="menu-panel">
               <button type="button" data-action="run-backlog"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>旧关自动补打</span><small>跨章节复查已知缺星关卡，使用已有干员，不补理智</small></button>
               <button type="button" data-action="run-pending"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>补打未通关</span><small>复查本章记录，先演习再正式，不升级干员</small></button>
-              <button type="button" data-action="run-event"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>限时活动连推</span><small>星星不愿入睡 · 普通 → EX → 突袭，理智不足保留断点</small></button>
+              <button type="button" data-action="run-event"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>限时活动连推</span><small>未许之地·复刻 · 普通 → EX → 突袭，理智不足保留断点</small></button>
               <button type="button" data-action="run-current"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>从当前地图推图</span><small>选好对应章节，沿用已保存的干员记录，不升级干员</small></button>
 <button type="button" data-action="refresh"><svg class="icon" aria-hidden="true"><use href="#i-users"></use></svg><span>更新干员</span><small>从游戏重新识别干员与养成信息</small></button>
 <button type="button" data-action="plan"><svg class="icon" aria-hidden="true"><use href="#i-filter"></use></svg><span>筛选作业</span><small>匹配适合当前干员的自动战斗脚本</small></button>
@@ -1641,7 +1643,7 @@ body{background:var(--bg)}
     els.workflowMessage.textContent = summary.message;
     const meta = [];
     const eventRows = Array.isArray(appState.progress) ? appState.progress.filter(function (row) {
-      return isObj(row) && /^DS-(?:EX-|TR-)?[1-8]$/.test(row.code) && row.state === 'cleared';
+      return isObj(row) && /^UR-(?:EX-|TR-)?[1-8]$/.test(row.code) && row.state === 'cleared';
     }) : [];
     if (status.action === 'run-backlog' && isObj(appState.backlog)) {
       const b = appState.backlog;
@@ -1661,10 +1663,10 @@ body{background:var(--bg)}
           return re.test(r.code) && r.mode === mode && r.stars === stars;
         }).map(function (r) { return r.code; })).size;
       };
-      meta.push({ label: '星星不愿入睡', value: '普通 ' + count(/^DS-[1-8]$/, 'normal', 3) +
-        '/8 · EX ' + count(/^DS-EX-/, 'normal', 3) + '/8' });
-      meta.push({ label: '满星进度', value: '突袭 ' + count(/^DS-EX-/, 'raid', 4) +
-        '/8 · 教学 ' + count(/^DS-TR-1$/, 'normal', 3) + '/1' });
+      meta.push({ label: '未许之地·复刻', value: '普通 ' + count(/^UR-[1-8]$/, 'normal', 3) +
+        '/8 · EX ' + count(/^UR-EX-/, 'normal', 3) + '/8' });
+      meta.push({ label: '满星进度', value: '突袭 ' + count(/^UR-EX-/, 'raid', 4) +
+        '/8 · 教学 ' + count(/^UR-TR-1$/, 'normal', 3) + '/1' });
     }
     if (campaignState) meta.push({ label: campaignPrefix + '状态', value: campaignLabel(campaignState) });
     if (campaign.active_group) meta.push({ label: currentCampaign ? '记录所在分区' : '上轮所在分区', value: str(campaign.active_group) });
@@ -2032,7 +2034,7 @@ body{background:var(--bg)}
     if (commandBusy || stopBusy) return;
     const label = actionLabel(action);
     if (!beginCommand(label)) return;
-    const chapter = action === 'run-event' ? 'DS' : ['run-backlog','run-all','resume-all','scan-all'].includes(action) ? 'ALL' : currentChapter();
+    const chapter = action === 'run-event' ? 'UR' : ['run-backlog','run-all','resume-all','scan-all'].includes(action) ? 'ALL' : currentChapter();
     const payload = Object.assign({ action: action, chapter: chapter }, isObj(extra) ? extra : {});
     const requestEpoch = commandEpoch;
     requestJson('/api/action', {

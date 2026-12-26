@@ -118,10 +118,10 @@ python worker.py run-all
 ```powershell
 python -m pip install pyinstaller
 New-Item -ItemType Directory -Force runtime | Out-Null
-powershell -ExecutionPolicy Bypass -File packaging/build_app.ps1 -AppName App-0.9.60
+powershell -ExecutionPolicy Bypass -File packaging/build_app.ps1 -AppName App-0.9.72
 ```
 
-`build_app.ps1` 调用 PyInstaller 和 `packaging/AutoStory.spec`，版本资源来自 `packaging/version.txt`。构建后保留外层的 `web/`、`assets/`、数据和 MAA 目录。自行构建可直接启动 `App-0.9.60` 内的程序。仓库中的 `active-release.json` 记录维护者构建的校验值，自行构建的文件哈希可能不同。使用带校验的启动器前，请核对本地构建结果与 `runtime/package-manifest.json`，按实际版本、目录和哈希更新本地清单。
+`build_app.ps1` 调用 PyInstaller 和 `packaging/AutoStory.spec`，版本资源来自 `packaging/version.txt`。构建后保留外层的 `web/`、`assets/`、数据和 MAA 目录。自行构建可直接启动 `App-0.9.72` 内的程序。仓库中的 `active-release.json` 记录维护者构建的校验值，自行构建的文件哈希可能不同。使用带校验的启动器前，请核对本地构建结果与 `runtime/package-manifest.json`，按实际版本、目录和哈希更新本地清单。
 
 ### WebView2 host
 

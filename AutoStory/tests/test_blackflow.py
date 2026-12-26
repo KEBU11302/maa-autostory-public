@@ -193,6 +193,63 @@ class Attribution(unittest.TestCase):
 
 
 class Navigation(unittest.TestCase):
+    def test_inhibitor_close_requires_cross_and_description(self):
+        import numpy as np
+        image = np.zeros((720, 1280, 3), dtype=np.uint8)
+        vision = Mock()
+        texts = [dict(text=name, x=x, y=y, score=.99, box=[x-50, y-10, x+50, y+10])
+                 for name, x, y in (("选择招募组合", 673, 35), ("特殊抑制器", 624, 273),
+                                    ("目标生命上限+2，回复2目标生命", 698, 320))]
+        vision.texts.return_value = texts
+        self.assertIsNone(navigation.opening_action(vision, image, "稳扎稳打"))
+        for i in range(36):
+            image[532+i, [628+i, 663-i]] = 180
+        self.assertEqual((646, 550), navigation.opening_action(vision, image, "稳扎稳打"))
+        vision.texts.return_value = texts[:-1]
+        self.assertIsNone(navigation.opening_action(vision, image, "稳扎稳打"))
+
+    def test_initial_tickets_require_all_three_buttons_and_names(self):
+        image = Mock(shape=(720, 1280))
+        vision = Mock()
+        texts = [dict(text=name, x=x, y=y, score=.99, box=[x-55, y-12, x+55, y+12])
+                 for name, x, y in (("初始招募", 673, 35), ("重装招募券", 351, 331),
+                                    ("术师招募券", 640, 331), ("狙击招募券", 929, 331))]
+        vision.texts.return_value = texts
+        self.assertTrue(navigation.initial_tickets(vision, image))
+        vision.match.side_effect = [True, True, None]
+        self.assertFalse(navigation.initial_tickets(vision, image))
+        vision.texts.return_value = texts[:-1]
+        self.assertFalse(navigation.initial_tickets(vision, image))
+
+    def test_unselected_opening_card_requires_unique_role(self):
+        image = Mock(shape=(720, 1280))
+        vision = Mock()
+        title = dict(text="选择招募组合", score=.99, x=674, y=35, box=[605, 22, 740, 48])
+        card = dict(text="稳扎稳打", score=.99, x=456, y=469)
+        for texts in ([card], [title, card, card], [title, dict(card, y=415)],
+                      [title, card, dict(card, text="你确定要这么做？")]):
+            vision.texts.return_value = texts
+            self.assertIsNone(navigation.opening_action(vision, image, "稳扎稳打"))
+        vision.texts.return_value = [title, card]
+        self.assertEqual((456, 365), navigation.opening_action(vision, image, "稳扎稳打"))
+
+    def test_stale_opening_requires_same_explicit_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "current"
+            path = folder / "maa/debug/asst.log"
+            path.parent.mkdir(parents=True)
+            path.write_text('append_callback | ConnectionInfo {"details":{"address":"local"}}\n'
+                            'append_callback | SubTaskError {"taskchain":"Roguelike",'
+                            '"pre_task":"BlackFlow@Roguelike@LastRewardConfirm"}\n', encoding="utf8")
+            (folder / "events.ndjson").write_text(json.dumps(task("StartExplore")), encoding="utf8")
+            row = dict(state="error", started=1, started_at="start", entry_difficulty=5, recruits=[], battles=[])
+            write_json(folder / "state.json", dict(state="error", started="start", accepted_ns=123))
+            with patch("autostory.blackflow_recovery.recent", return_value=False):
+                self.assertFalse(runner.retryable_opening(folder, row, "local"))
+                for token in (124, 123):
+                    write_json(folder.parent / "loop.json", dict(current="current", state="running", resume_from_ns=token))
+                    self.assertEqual(token == 123, runner.retryable_opening(folder, row, "local", paused=True))
+
     def test_selected_role_requires_its_own_confirmation(self):
         image = Mock(shape=(720, 1280))
         vision = Mock()
@@ -239,7 +296,7 @@ class Navigation(unittest.TestCase):
             prefix = "BlackFlow@Roguelike@"
             start = rules[prefix + "StartExplore"]
             self.assertEqual("DoNothing", start["action"])
-            self.assertEqual([prefix + "RolesConfirm"], start["next"])
+            self.assertEqual([prefix + "RolesConfirm", prefix + "RecruitMain"], start["next"])
             self.assertEqual(roi, rules[prefix + "RolesConfirm"]["roi"])
             self.assertEqual(1, rules[prefix + "RolesConfirm"]["maxTimes"])
 

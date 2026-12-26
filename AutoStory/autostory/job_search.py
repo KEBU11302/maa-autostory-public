@@ -2,7 +2,7 @@
 import copy,json,time,re
 from .common import DATA,ROOT,read_json,write_json,check_stop,now
 from .campaign import stage_info
-from .job_sources import canonical,sha,additional_jobs
+from .job_sources import canonical,sha,additional_jobs,assignment_ids
 from . import workflow
 
 
@@ -30,7 +30,9 @@ def query_specs(catalog,code,mode):
 def _cached_page(store,kind,params,force,meta):
     key={'kind':kind,'params':params};path=store.cache/'search-v2'/(sha(key)+'.json')
     try:old=read_json(path,{})
+    except InterruptedError:raise
     except (ValueError,OSError):old={}
+    if not isinstance(old,dict):old={}
     stamp=old.get('at')
     if (not force and old.get('query')==key and type(stamp) in (int,float)
             and 0<=time.time()-stamp<900 and isinstance(old.get('payload'),dict)):
@@ -39,7 +41,7 @@ def _cached_page(store,kind,params,force,meta):
     write_json(path,{'at':time.time(),'query':key,'payload':payload});return payload
 
 
-def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,exclude_ids=()):
+def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,exclude_ids=(),*,first_stage=None):
     from .jobs import _search_segment,supports_mode,JobServiceUnavailable
     from .attempts import job_fingerprint
     code=_search_segment(code,'作业代码');mode=_search_segment(mode,'难度')
@@ -50,6 +52,7 @@ def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,
           'capped':False,'exhausted':False,'complete':False,'stop_reason':'','queries':[],'sources':[],
           'errors':[],'duplicates':0,'malformed':0,'unavailable':[],'at':now()}
     store.last_search=meta;results=[];by_content={};seen_ids=set();excluded=set(exclude_ids);set_ids=set()
+    public_ids=set()
     def persist():
         meta.update(at=now(),candidates=len(results));store.last_search=copy.deepcopy(meta)
         write_json(store.cache/f'{code}-{mode}-coverage.json',meta)
@@ -62,7 +65,9 @@ def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,
         except (ValueError,KeyError,TypeError):meta['malformed']+=1;return
         if not isinstance(doc,dict):
             meta['malformed']+=1;return
-        if store.catalog.code(doc.get('stage_name'))!=code or not supports_mode(doc,mode):return
+        if store.catalog.code(doc.get('stage_name'))!=code:return
+        if type(ident) is int:public_ids.add(ident)
+        if not supports_mode(doc,mode):return
         # PRTS query payloads are previews: actions are deliberately omitted.
         # Equal rosters do not prove equal battle scripts. Deduplicate previews
         # by their source ID; full external documents can use executable hashes.
@@ -88,7 +93,8 @@ def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,
         meta['queries'].append(q);page=1;signatures=set()
         while True:
             check_stop();workflow.update('planning',code=code,mode=mode,message=f'{code}：正在完整检索 {kind}，第{page}页')
-            params={'page':page,'limit':20,'desc':True if kind=='set' else 'true',
+            page_size=100 if augment_stage and kind=='stage' else 20
+            params={'page':page,'limit':page_size,'desc':True if kind=='set' else 'true',
                     ('order_by' if kind=='set' else 'orderBy'):'id',**query}
             if kind=='set':params['only_following']=False
             payload=_cached_page(store,kind,params,force,meta)
@@ -110,9 +116,48 @@ def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,
             yield rows,q
             if not nxt:q['complete']=True;persist();return
             page+=1;persist();time.sleep(.15)
+    def include_indexes(sources):
+        reports=[]
+        for source in sources:
+            if source.get('enabled',True) is not True:continue
+            check_stop()
+            report={'name':source['name'],'url':source['url'],'complete':False,'errors':[]}
+            reports.append(report)
+            try:
+                ids,total=assignment_ids(source,store.cache,store.catalog,code,report,force)
+                report.update(total=total,matched_ids=len(ids))
+                origin={'name':source['name'],'kind':'author_index','url':source['url']}
+                for row in results:
+                    if row['id'] in ids and origin not in row['provenance']:row['provenance'].append(origin)
+                missing=sorted(ids-public_ids-excluded)
+                report['requested']=len(missing)
+                # Never trust titles, teams or difficulty from the public index.
+                # Resolve missing IDs through PRTS, then use the normal guards.
+                for start in range(0,len(missing),20):
+                    batch=missing[start:start+20];found=set()
+                    for rows,q in pages('members',{'copilotIds':','.join(map(str,batch))}):
+                        if any(row['id'] not in batch for row in rows):
+                            raise JobServiceUnavailable('作者索引编号筛选未生效')
+                        found.update(row['id'] for row in rows)
+                        for row in rows:add(row,origin)
+                    meta['unavailable'].extend(sorted(set(batch)-found))
+                report.update(complete=not report['errors'],jobs=sum(row['id'] in ids for row in results))
+            except InterruptedError:raise
+            except Exception as exc:
+                report['errors'].append({'error':str(exc)})
+        return reports
     try:
         if limit==0:meta.update(capped=True,stop_reason='limit');return []
+        source_config=read_json(ROOT/'job-sources.json',{})
+        supplemental=source_config.get('supplemental',{})
+        # Keep the active-event fast path: its caller explicitly asks for one
+        # map first, and reopens all sources if those candidates are rejected.
+        augment_stage=bool(first_stage and supplemental and not stage_info(code,mode).get('active_only'))
+        targeted=False
         specs=query_specs(store.catalog,code,mode)
+        if first_stage:
+            specific=('stage',{'levelKeyword': first_stage})
+            specs=[specific]+[q for q in specs if q!=specific]
         for kind,query in specs:
             for rows,q in pages(kind,query):
                 origin={'name':'PRTS Plus','kind':kind,'query':query}
@@ -126,8 +171,18 @@ def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,
                     for row in rows:add(row,origin)
                 if limit is not None and len(results)>=limit:
                     meta.update(capped=True,stop_reason='limit');return results[:limit]
+            # A live event's internal map ID is unambiguous. Keep the first
+            # bounded batch as hints only. The controller falls back to the
+            # full source list if every eligible document is later rejected.
+            if (first_stage and kind=='stage' and query.get('levelKeyword')==first_stage
+                    and meta['queries'][-1]['complete'] and meta['eligible'] and not excluded):
+                if augment_stage:
+                    targeted=True
+                    break
+                meta.update(stop_reason='eligible')
+                write_json(store.cache/f'{code}-{mode}-search.json',results)
+                return results
         extra_ids=set()
-        source_config=read_json(ROOT/'job-sources.json',{})
         for ident in source_config.get('prts_sets',[]):
             check_stop()
             if type(ident) is not int or ident<=0:raise ValueError('配置的作业集编号无效')
@@ -144,13 +199,15 @@ def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,
                 found.update(row['id'] for row in rows)
                 for row in rows:add(row,{'name':'PRTS Plus 作业集','kind':'members'})
             meta['unavailable'].extend(sorted(set(batch)-found))
+        indexed=include_indexes(supplemental.get('prts_indexes',[]))
         extra,reports=additional_jobs(store.cache,force,code,store.catalog)
-        meta['sources']=[{'name':'PRTS Plus','complete':all(q['complete'] for q in meta['queries'])},*reports]
+        meta['sources']=[{'name':'PRTS Plus','complete':not targeted and all(q['complete'] for q in meta['queries'])},*indexed,*reports]
         for item in extra:
             check_stop();add(item,{'name':item['source'],'url':item.get('source_url','')})
         results.sort(key=lambda item:(-float(item.get('rating_ratio',0) or 0),-int(item.get('like',0) or 0),str(item['id'])))
         complete=all(s['complete'] for s in meta['sources'])
-        meta.update(complete=complete,exhausted=complete,stop_reason='exhausted' if complete else 'source_incomplete',set_members=len(set_ids|extra_ids))
+        reason='eligible' if targeted else ('exhausted' if complete else 'source_incomplete')
+        meta.update(complete=complete,exhausted=complete,stop_reason=reason,set_members=len(set_ids|extra_ids))
         # A refill deliberately omits this run's attempted IDs. Keep the
         # unfiltered preview file intact for subsequent runs and other rosters.
         if not excluded:write_json(store.cache/f'{code}-{mode}-search.json',results)

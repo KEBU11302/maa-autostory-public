@@ -5,7 +5,7 @@ import json
 import time
 
 from .blackflow_stats import key
-from .common import write_json
+from .common import read_json, write_json
 
 TARGET = 5
 MAX_AGE = 20 * 60
@@ -31,16 +31,28 @@ def callback_records(path, markers):
             yield line, record
 
 
-def retryable_opening(folder, result, serial):
-    """Only a fresh, failed handoff between squad selection and first recruitment."""
+def retryable_opening(folder, result, serial, *, paused=False):
+    """Require a fresh handoff or an explicitly resumed matching loop interruption."""
+    tickets = (folder / "resumed.json").exists()
     if (result.get("state") != "error" or result.get("started") != 1
             or result.get("entry_difficulty") != TARGET or result.get("battles") != []
             or result.get("recruits") != [] or result.get("settlement") is not None
-            or (folder / "resumed.json").exists() or (folder / "next.json").exists()):
+            or (tickets and (not paused or not result.get("resumed") or (folder / "tickets_resumed.json").exists()))
+            or (folder / "next.json").exists()):
         return False
     events = folder / "events.ndjson"
     debug = folder / "maa/debug/asst.log"
-    if not recent(events) or not debug.is_file():
+    if not events.is_file() or not debug.is_file():
+        return False
+    if paused:
+        loop = read_json(folder.parent / "loop.json", {})
+        state = read_json(folder / "state.json", {})
+        if (loop.get("current") != folder.name or loop.get("state") != "running"
+                or not loop.get("resume_from_ns") or loop["resume_from_ns"] != state.get("accepted_ns")
+                or state.get("state") != "error" or not state.get("started")
+                or state["started"] != result.get("started_at")):
+            return False
+    elif not recent(events):
         return False
     try:
         event = json.loads(events.read_text(encoding="utf8"))
@@ -58,21 +70,21 @@ def retryable_opening(folder, result, serial):
                 return False
             connected = True
         if "SubTaskError " in line:
-            failed = (record.get("taskchain") == "Roguelike"
-                      and record.get("pre_task") == "BlackFlow@Roguelike@SquadConfirmRewardPopup")
+            tasks = ("BlackFlow@Roguelike@Begin",) if tickets else (
+                "BlackFlow@Roguelike@SquadConfirmRewardPopup", "BlackFlow@Roguelike@LastRewardConfirm")
+            failed = record.get("taskchain") == "Roguelike" and record.get("pre_task") in tasks
     return connected and failed
 
 
 def opening_overlay(folder, roi):
     prefix = "BlackFlow@Roguelike@"
-    # A new MaaCore instance initializes its opening recruitment state on the
-    # StartExplore callback. Match the selected card without touching the game.
-    # The next step alone can click, inside the double-checked card.
+    # The difficulty plugin can click the card even with DoNothing. Accept the
+    # recruitment page if the confirmation has already disappeared.
     rules = {
         prefix + "Begin": {"next": [prefix + "StartExplore"]},
         prefix + "StartExplore": {"template": prefix + "LastRewardConfirm.png",
                                   "action": "DoNothing", "roi": roi, "templThreshold": .92,
-                                  "postDelay": 0, "next": [prefix + "RolesConfirm"]},
+                                  "postDelay": 0, "next": [prefix + "RolesConfirm", prefix + "RecruitMain"]},
         prefix + "RolesConfirm": {"roi": roi, "templThreshold": .92, "maxTimes": 1, "exceededNext": []},
     }
     write_json(folder / "overlay/resource/tasks/roles_retry.json", rules)
@@ -110,6 +122,70 @@ def retryable_map(folder, result, serial):
                 and details.get("task", "").split("@")[-1] == "ExitThenAbandon"):
             stopped = True
     if connected and failed and stopped and type(floor) is int and 1 <= floor <= 5:
+        return floor
+    return None
+
+
+def employ_timeout(debug):
+    """Match only exhaustion of the confirmation step after leaving an employ node."""
+    exhausted = False
+    with debug.open(encoding="utf8", errors="replace") as stream:
+        for line in stream:
+            if '"cur_task":' in line and '"cur_retry":' in line:
+                exhausted = False
+                if '"cur_task":"BlackFlow@Roguelike@EmployLeave"' in line:
+                    try:
+                        details = json.loads(line[line.index("{"):])["details"]
+                        exhausted = (details["cur_retry"] == details["retry_times"] == 20
+                                     and "BlackFlow@Roguelike@EmployLeaveConfirm" in details["to_be_recognized"])
+                    except (KeyError, ValueError, TypeError):
+                        return False
+    return exhausted
+
+
+def shop_timeout(folder):
+    with (folder / "maa/debug/asst.log").open("rb") as f:
+        f.seek(max(0, f.seek(0, 2) - 131072))
+        rows = [line for line in f if b'"cur_retry":' in line and b'"cur_task":' in line]
+    return bool(rows and all(key in rows[-1] for key in (
+        b'"cur_task":"BlackFlow@Roguelike@ScrapTradeAction"', b'"cur_retry":20,"retry_times":20',
+        b'"to_be_recognized":["BlackFlow@Roguelike@ScrapTradeBuyConfirm"]')))
+
+
+def paused_floor(folder, result, serial):
+    """Require a matching interruption, then let run_one recheck the live map twice."""
+    loop = read_json(folder.parent / "loop.json", {})
+    state = read_json(folder / "state.json", {})
+    interrupted = state.get("state") == "stopped" and state.get("message") == "肉鸽已让行，保留当前探索"
+    failed = state.get("state") == "error"
+    if (loop.get("current") != folder.name or not (interrupted or failed)
+            or state.get("accepted_ns") not in (loop.get("resume_from_ns", loop.get("accepted_ns")), loop.get("accepted_ns"))
+            or result.get("state") != state.get("state") or result.get("started") != 1
+            or result.get("started_at") != state.get("started")
+            or result.get("entry_difficulty") != TARGET or result.get("settlement")
+            or result.get("confirmed_defeat") or not result.get("aligned")
+            or result.get("conflicting_flags") or not result.get("core_seen")
+            or any(b.get("outcome") != "win" for b in result["battles"])
+            or (folder / "next.json").exists()):
+        return None
+    debug = folder / "maa/debug/asst.log"
+    addresses = {r["details"]["address"] for _, r in callback_records(debug, ["ConnectionInfo "])
+                 if "address" in r.get("details", {})}
+    if addresses != {serial}:
+        return None
+    lines = (folder / "events.ndjson").read_text(encoding="utf8").splitlines()
+    event = json.loads(lines[-1]) if lines else {}
+    shop = event.get("details", {}).get("node_type") == "scrap_shop" and shop_timeout(folder)
+    if (folder / "map_resumed.json").exists():
+        previous = read_json(folder / "last_resume_event.json", {})
+        if previous.get("time") == event.get("time") or (not previous and not shop):
+            return None
+    if failed:
+        lost_focus = state.get("message") == "设备或游戏不在前台"
+        if not (lost_focus or shop) and (event.get("details", {}).get("node_type") != "employ" or not employ_timeout(debug)):
+            return None
+    floor = event.get("details", {}).get("floor")
+    if event.get("what") == "BlackFlowRoutingDecision" and type(floor) is int and 1 <= floor <= 5:
         return floor
     return None
 

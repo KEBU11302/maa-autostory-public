@@ -10,7 +10,7 @@ import urllib.request
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.9.60'
+VERSION = '0.9.65'
 EXE = ROOT / f'App-{VERSION}/MAA自动推图助手.exe'
 
 
@@ -79,7 +79,7 @@ def main():
                 browser = play.chromium.launch(headless=True)
                 results = [check_page(browser, url, action, chapter)
                            for action, chapter in (('run-pending', '5'), ('run-current', 'TL-EX'),
-                                                   ('run-event', 'DS'), ('run-backlog', 'ALL'))]
+                                                   ('run-event', 'UR'), ('run-backlog', 'ALL'))]
                 browser.close()
             assert not (project / 'runtime/worker.log').exists()
             print(json.dumps(dict(ok=True, version=info['version'], intercepted=results, tasks_started=0)))

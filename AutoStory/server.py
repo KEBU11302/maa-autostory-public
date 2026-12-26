@@ -41,7 +41,7 @@ def parse_action_request(body):
     """Validate an /api/action body into (action,chapter,extra_args)."""
     action=body.get('action')
     if not isinstance(action,str) or action not in ACTIONS:raise ValueError('不支持的操作')
-    if action=='run-event':return action,'DS',[]
+    if action=='run-event':return action,'UR',[]
     if action=='run-backlog':return action,'ALL',[]
     if action=='fight' and 'chapter' not in body:
         raise ValueError('代理作战需要关卡编号（chapter）')
