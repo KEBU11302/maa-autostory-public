@@ -279,7 +279,9 @@ def reconcile_status(status, data_dir):
     if claim_alive:
         if claim.get('run_id') and result.get('run_id') == claim.get('run_id'):
             return result, result.get('state') == 'running'
-        merged = dict(result)
+        # During startup (and throughout a Sami run) status.json may still
+        # describe an unrelated run. Never carry its result into this claim.
+        merged = {}
         for key in ('run_id', 'pid', 'pid_created', 'action', 'chapter', 'started', 'accepted_ns'):
             if claim.get(key) is not None:
                 merged[key] = claim[key]

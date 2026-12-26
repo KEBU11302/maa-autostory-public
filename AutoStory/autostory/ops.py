@@ -32,7 +32,8 @@ from .runtime_state import identity_alive, reconcile_status
 
 SEVERITY_ORDER = {'ok': 0, 'info': 0, 'running': 1, 'warn': 2, 'error': 3}
 OVERALL_LABELS = {'ok': '正常', 'running': '运行中', 'warning': '需要留意', 'error': '需要处理'}
-CARE_SLOT = re.compile(r'^\d{8}-(?:08|20)$')
+SHIFT_LOG_ENTRY = re.compile(r'(?m)^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d) ')
+SAMI_MONITOR_MAX_AGE = dt.timedelta(seconds=90)
 CARE_MISSING_AFTER = dt.timedelta(minutes=20)
 MASTERY_OVERDUE = dt.timedelta(minutes=45)
 SHIFT_OVERDUE = dt.timedelta(minutes=90)
@@ -134,8 +135,6 @@ def _task(tid, label, severity, state_label, message, *, updated=None,
 
 def worker_task(data, moment):
     raw = _read(Path(data) / 'status.json')
-    if not isinstance(raw, dict) or not raw:
-        return _task('worker', '推图任务', 'ok', '空闲', '没有后台推图任务记录')
     effective, _running = reconcile_status(raw, data)
     state = effective.get('state') or 'idle'
     run_id = effective.get('run_id') or ''
@@ -145,6 +144,10 @@ def worker_task(data, moment):
     chapter = effective.get('chapter') or ''
     target = ' '.join(part for part in (action, chapter) if part)
     if state == 'running':
+        if action == 'roguelike':
+            theme = {'Sami': '银凇止境', 'BlackFlow': '黑流树海'}.get(chapter, '集成战略')
+            return _task('worker', '后台任务', 'running', '运行中', f'{theme}正在使用模拟器',
+                         updated=updated, detail=f'本局编号 {run_id[:12]}' if run_id else '')
         message = effective.get('message') or (f'{target} 正在执行' if target else '后台任务正在执行')
         return _task('worker', '推图任务', 'running', '运行中', message, updated=updated,
                      detail=f'run {run_id[:12]}' if run_id else '')
@@ -167,18 +170,37 @@ def worker_task(data, moment):
                  effective.get('message') or '没有运行中的推图任务', updated=updated)
 
 
+def _care_result(record):
+    """Each item is a batch, and requested runs are not evidence of clears."""
+    fights = record.get('fights', [])
+    verified = 0
+    uncertain = not isinstance(fights, list)
+    if uncertain:
+        fights = []
+    for batch in fights:
+        count = batch.get('verified') if isinstance(batch, dict) else None
+        requested = batch.get('requested', count) if isinstance(batch, dict) else None
+        if (type(count) is not int or type(requested) is not int
+                or not 0 <= count <= requested):
+            uncertain = True
+            continue
+        verified += count
+        if requested != count or batch.get('issues'):
+            uncertain = True
+    if not verified and record.get('spent'):
+        uncertain = True
+    text = f'已核实 {verified} 场，消耗 {record.get("spent") or 0} 理智'
+    if type(record.get('remaining')) is int:
+        text += f'，剩 {record["remaining"]}'
+    if uncertain:
+        text += '，部分批次待核实'
+    return text, uncertain
+
+
 def care_task(data, moment):
     base = Path(data) / 'care'
-    runs = []
-    if base.is_dir():
-        for folder in base.iterdir():
-            if folder.is_dir() and CARE_SLOT.fullmatch(folder.name):
-                record = _read(folder / 'result.json')
-                runs.append((folder.name, record if isinstance(record, dict) else None))
-    runs.sort(key=lambda item: item[0])
     expected = duty.care_slot(moment)
     appointment = duty.care_appointment(expected)
-    latest_slot, latest = runs[-1] if runs else (None, None)
     try:
         next_at = duty.next_care(moment)
     except Exception:  # pragma: no cover - defensive only
@@ -192,15 +214,14 @@ def care_task(data, moment):
     def evaluated(slot, record):
         updated = _stamp((record or {}).get('updated'))
         state = (record or {}).get('state')
-        fights = (record or {}).get('fights') or []
-        spent = (record or {}).get('spent') or 0
         title = _slot_short(slot)
         if state == 'done':
-            remaining = (record or {}).get('remaining')
-            message = f'{title} 已完成：正式 {len(fights)} 场，消耗 {spent} 理智'
-            if isinstance(remaining, int):
-                message += f'，剩 {remaining}'
-            return _task('care', '早晚托管', 'ok', '已完成', message, updated=updated,
+            summary, uncertain = _care_result(record)
+            if uncertain:
+                return _task('care', '早晚托管', 'warn', '待核实', f'{title} {summary}',
+                             updated=updated, detail=next_text,
+                             alerts=[_alert(f'care:result:{slot}', 'warn', f'{title} 代理结算待核实')])
+            return _task('care', '早晚托管', 'ok', '已完成', f'{title} {summary}', updated=updated,
                          detail=next_text)
         if state == 'running':
             return _task('care', '早晚托管', 'running', '运行中',
@@ -209,15 +230,19 @@ def care_task(data, moment):
         if state in ('stopped', 'error', 'interrupted'):
             reason = (record or {}).get('error') or (record or {}).get('step') or '未知原因'
             message = f'{title} 已停止：{reason}'
-            return _task('care', '早晚托管', 'warn', '已停止', message, updated=updated,
+            progress = ' · ' + _care_result(record)[0] if record.get('fights') or record.get('spent') else ''
+            return _task('care', '早晚托管', 'warn', '已停止', message + progress, updated=updated,
                          detail=next_text,
                          alerts=[_alert(f'care:failed:{slot}', 'warn', message)])
         return _task('care', '早晚托管', 'warn', '结果不明', f'{title} 没有可用的结果记录',
                      updated=updated, detail=next_text,
                      alerts=[_alert(f'care:result:{slot}', 'warn', f'{title} 结果不明')])
 
-    if latest_slot is not None and latest_slot >= expected:
-        return evaluated(latest_slot, latest)
+    # A future directory must not mask a missed slot. Avoid opening the
+    # entire history on every refresh, including when paused.
+    if (base / expected).is_dir():
+        record = _read(base / expected / 'result.json')
+        return evaluated(expected, record if isinstance(record, dict) else None)
 
     # No record for the slot that should have run by now.
     overdue = moment >= appointment + CARE_MISSING_AFTER
@@ -227,8 +252,9 @@ def care_task(data, moment):
                      detail=next_text,
                      alerts=[_alert(f'care:missing:{expected}', 'warn',
                                     f'{title} 时段没有执行记录')])
-    if latest_slot is not None and latest is not None:
-        # The previous slot is still the newest record; show its outcome.
+    latest_slot = duty.care_slot(appointment - dt.timedelta(hours=12))
+    latest = _read(base / latest_slot / 'result.json')
+    if isinstance(latest, dict):
         previous = evaluated(latest_slot, latest)
         state = latest.get('state')
         if state == 'running':
@@ -244,17 +270,15 @@ def care_task(data, moment):
 
 
 def _shift_error(text):
-    """Return the last unrecovered traceback from shift243's rotation log."""
-    index = text.rfind('Traceback (most recent call last)')
-    if index < 0:
-        return None
-    begin = text.rfind('\n', 0, index) + 1
-    at = _stamp(text[begin:begin + 19])
-    rest = text[index:]
-    if any(marker in rest for marker in ('已回读队列', '宿舍已确认', '已确认队列')):
-        return None
-    lines = [line.strip() for line in rest.splitlines() if line.strip()]
-    return {'at': at, 'message': (lines[-1] if lines else 'Traceback')[:200]}
+    """One timestamp per log call, including a whole chained traceback."""
+    entries = SHIFT_LOG_ENTRY.split(text)
+    for i in range(len(entries) - 2, 0, -2):
+        body = entries[i + 1].strip()
+        if body.startswith('Traceback (most recent call last)'):
+            return {'at': _stamp(entries[i]), 'message': body.splitlines()[-1].strip()[:200]}
+        if any(marker in body for marker in ('已回读队列', '宿舍已确认', '已确认队列')):
+            return None
+    return None
 
 
 def shift_task(data, moment):
@@ -274,7 +298,8 @@ def shift_task(data, moment):
     next_event = duty.shift_next(state, timestamp)
     kind_cn = {'switch': '换班', 'rest': '整理宿舍'}
     if phase in ('switch', 'rest'):
-        due = _stamp(state.get('switch_at' if phase == 'switch' else 'rest_at'))
+        due_key = 'switch_at' if phase == 'switch' else 'rest_at'
+        due = _stamp(state.get('switched_at' if state.get('pending_rest') else due_key))
         overdue = (moment - due).total_seconds() if due else 0
         message = (f"当前 {label} 班，已到{kind_cn[phase]}时间"
                    + (f"（原定 {_hm(due, moment)}）" if due else ''))
@@ -284,11 +309,7 @@ def shift_task(data, moment):
             alerts.append(_alert(f'shift:overdue:{phase}', 'warn',
                                  f'已超过 90 分钟未完成：{message}'))
         state_label = '待换班' if phase == 'switch' else '待整理宿舍'
-        if next_event:
-            at = _quarter(dt.datetime.fromtimestamp(next_event[1], duty.CST))
-            detail = f'下一安排 {kind_cn[next_event[0]]} {_hm(at, moment)}'
-        else:
-            detail = ''
+        detail = ''
     else:
         if next_event:
             at = _quarter(dt.datetime.fromtimestamp(next_event[1], duty.CST))
@@ -303,11 +324,11 @@ def shift_task(data, moment):
     error = _shift_error(_tail(base / 'rotation.log'))
     if error:
         severity = 'warn'
-        message += f"；上次操作出错（{_hm(error['at'], moment)}）"
+        message += f"；最近异常（{_hm(error['at'], moment)}）"
         detail = (detail + '；' if detail else '') + error['message']
         stamp = error['at'].isoformat() if error['at'] else str(error['message'])
         alerts.append(_alert(f'shift:error:{stamp}', 'warn',
-                             f"上次操作出错：{error['message']}"))
+                             f"最近异常：{error['message']}"))
     return _task('shift243', '基建 243 换班', severity, state_label, message,
                  updated=updated, detail=detail, alerts=alerts)
 
@@ -357,7 +378,7 @@ def blackflow_task(data, moment):
     completed = loop.get('completed') or 0
     wins = loop.get('wins') or 0
     detail = f'已完成 {completed} 局，通关 {wins} 局'
-    link = '../blackflow/实时进度.html'
+    link = '../blackflow/实时进度.html' if (Path(data) / 'blackflow/实时进度.html').is_file() else None
     alive = identity_alive(loop) if state in ('running', 'between', 'waiting') else None
     alerts = []
     severity = 'info'
@@ -384,6 +405,67 @@ def blackflow_task(data, moment):
                  updated=updated, detail=detail, link=link, alerts=alerts)
 
 
+def _sami_progress(sample):
+    """Consume the monitor's settled rows, including resumed fights, once."""
+    fights = sample.get('fights')
+    if not isinstance(fights, list):
+        fights = []
+    rows = [row for row in fights if isinstance(row, list) and len(row) == 3
+            and all(isinstance(field, str) for field in row)]
+    parts = []
+    floor = sample.get('floor')
+    if isinstance(floor, str) and floor:
+        parts.append(floor)
+    if not rows:
+        return '', parts
+    results = [row[2] for row in rows]
+    manual = results.count('胜利（手动接管）')
+    wins = results.count('胜利') + manual
+    parts.append(f"本局 {wins} 胜 {results.count('失败')} 负")
+    if manual:
+        parts.append(f'含手动 {manual} 场')
+    _, stage, result = rows[-1]
+    if result not in ('作战中', '待结算', '待核实'):
+        return '', parts
+    message = f'{stage} · {result}'
+    kills = sample.get('kills')
+    if result == '作战中' and isinstance(kills, str) and kills:
+        message += f' · 击杀 {kills}'
+    return message, parts
+
+
+def _sami_live(base, state, moment, updated, message, detail):
+    run = state.get('run_id')
+    sample = _read(base / 'monitor.json')
+    alerts = []
+    link = None
+    label = '运行中'
+    if run and isinstance(sample, dict) and sample.get('run') == run:
+        at = _stamp(sample.get('at'))
+        if (not at or abs(moment - at) > SAMI_MONITOR_MAX_AGE
+                or sample.get('watching') is False):
+            label = '监控过期'
+            alerts.append(_alert(f'sami:monitor:{run}', 'warn',
+                                 '探索进程仍在，实时监控已停止或时间异常。请核对监控进程。'))
+        elif sample.get('state') == 'running' and (not updated or at >= updated):
+            current, parts = _sami_progress(sample)
+            message = current or message
+            detail = ' · '.join(filter(None, [detail, *parts]))
+            updated = at
+            if (base / '银凇实时进度.html').is_file():
+                link = '../sami/银凇实时进度.html'
+            if sample.get('health') == '长时间没有进展，需核实':
+                label = '进展待核实'
+                alerts.append(_alert(f'sami:stalled:{run}', 'warn',
+                                     '监控仍在更新，但长时间没有进展。请核对战斗画面和日志。'))
+    if not alerts and updated and moment - updated > dt.timedelta(minutes=13):
+        label = '进展待核实'
+        alerts.append(_alert(f'sami:stalled:{run}', 'warn',
+                             '超过 13 分钟未收到新进度，请核对探索记录和游戏画面。'))
+    return _task('sami', '银凇止境托管', 'warn' if alerts else 'running', label, message,
+                 updated=updated, detail=detail, link=link, alerts=alerts)
+
+
 def sami_task(data, moment):
     base = Path(data) / 'sami'
     state = _read(base / 'state.json')
@@ -391,9 +473,12 @@ def sami_task(data, moment):
     if not isinstance(state, dict) or not state:
         return _task('sami', '银凇止境托管', 'info', '未启用', '没有银凇止境记录')
     updated = _stamp(state.get('updated'))
-    message = state.get('message') or ''
+    message = str(state.get('message') or '').strip()
+    kind = state.get('state')
+    same_save = (kind == 'blocked' and state.get('run_id') and isinstance(resume, dict)
+                 and resume.get('run_id') == state['run_id'] and resume.get('floor'))
     detail = ''
-    if isinstance(resume, dict) and resume.get('floor'):
+    if same_save:
         detail = f"存档 {resume.get('date', '')} · {resume.get('floor')}"
     difficulty = _read(base / 'difficulty.json')
     if isinstance(difficulty, dict):
@@ -408,16 +493,29 @@ def sami_task(data, moment):
             detail = ' · '.join(bits + ([detail] if detail else []))
     alerts = []
     severity, label = 'info', '空闲'
-    kind = state.get('state')
-    parked = kind == 'blocked' and ('已保存' in message or '等待定时任务' in message)
+    if (base / 'STOP').exists():
+        return _task('sami', '银凇止境托管', 'info', '已停止', '已收到停止信号', updated=updated,
+                     detail=detail)
+    parked = kind == 'blocked' and message.startswith('已保存银凇探索')
     if parked:
-        severity, label = 'info', '已存盘待续'
+        if same_save:
+            severity, label = 'info', '已存盘待续'
+        else:
+            severity, label = 'warn', '存档待核实'
+            message = '找不到与本局匹配的续接记录，请先核对原局入口'
+            alerts.append(_alert('sami:save', 'warn', message))
+    elif same_save and resume.get('live') and '等待空闲后复核原局' in message:
+        severity, label = 'info', '等待让行'
     elif kind == 'running':
-        severity, label = 'running', '运行中'
-        if identity_alive(state) is False:
-            severity, label = 'warn', '进程已退出'
-            alerts.append(_alert(f'sami:stale:{state.get("run_id") or "unknown"}', 'warn',
-                                 '状态为 running，但记录的工作进程已退出'))
+        if identity_alive(state):
+            message = {'StartExplore': '开始探索', 'MissionCompletedFlag': '上一场胜利',
+                       'MissionFailedFlag': '上一场失败', 'NextLevel': '进入新楼层',
+                       'RoguelikeCombatEnd': '战斗结束，等待结算',
+                       'RoguelikeSettlement': '探索结算中'}.get(message, message.replace('StageInfo ', '作战中 · '))
+            return _sami_live(base, state, moment, updated, message or '正在探索', detail)
+        severity, label = 'warn', '进程已退出'
+        alerts.append(_alert(f'sami:stale:{state.get("run_id") or "unknown"}', 'warn',
+                             '状态为 running，但记录的工作进程已退出'))
     elif kind == 'blocked':
         severity, label = 'warn', '已阻塞'
         alerts.append(_alert('sami:blocked', 'warn',
@@ -427,9 +525,6 @@ def sami_task(data, moment):
         alerts.append(_alert('sami:error', 'warn', f'出错：{message or "未知原因"}'))
     elif kind == 'done':
         severity, label = 'ok', '本轮结束'
-    if (base / 'STOP').exists():
-        return _task('sami', '银凇止境托管', 'info', '已停止', '已收到停止信号', updated=updated,
-                     detail=detail)
     return _task('sami', '银凇止境托管', severity, label, message or '无消息',
                  updated=updated, detail=detail, alerts=alerts)
 
@@ -508,6 +603,10 @@ def collect(*, root=None, data=None, now=None):
         overall = 'running'
     else:
         overall = 'ok'
+    links = [{'label': 'AutoStory 控制台', 'href': 'http://127.0.0.1:18741/'}]
+    for task in tasks:
+        if task.get('link'):
+            links.append({'label': task['label'] + '详情', 'href': task['link']})
     return {
         'schema': 1,
         'application': 'MAA-AutoStory',
@@ -518,10 +617,7 @@ def collect(*, root=None, data=None, now=None):
         'alerts': alerts,
         'tasks': tasks,
         'next': _next_events(data, moment),
-        'links': [
-            {'label': 'AutoStory 控制台', 'href': 'http://127.0.0.1:18741/'},
-            {'label': '黑流树海实时进度', 'href': '../blackflow/实时进度.html'},
-        ],
+        'links': links,
     }
 
 
@@ -617,11 +713,13 @@ def maybe_notify(root, data, snapshot, previous, moment):
 
 # --- HTML page --------------------------------------------------------------
 
-def render_html(snapshot):
+def render_html(snapshot, *, live=False):
     esc = html.escape
     opened = set(snapshot.get('opened') or [])
     cards = []
-    for task in snapshot.get('tasks', []):
+    # Put live progress in the first viewport. Alerts already have a separate summary.
+    order = {'running': 0, 'error': 1, 'warn': 2, 'ok': 3, 'info': 4}
+    for task in sorted(snapshot.get('tasks', []), key=lambda t: order.get(t.get('severity'), 4)):
         alerts = [a for a in snapshot.get('alerts', []) if a.get('task') == task.get('id')]
         alert_html = ''
         if alerts:
@@ -670,7 +768,13 @@ def render_html(snapshot):
     stamp = _stamp(snapshot.get('generated_at'))
     if stamp:
         updated = stamp.strftime('%Y-%m-%d %H:%M:%S')
+    refresh = ('本机实时查看 · 每 10 秒读取一次' if live else
+               '离线快照 · 页面每 30 秒自动刷新，数据以生成时间为准')
+    script = ('<script src="/refresh.js"></script>' if live else
+              '<script>setTimeout(function () { location.reload(); }, 30000);</script>')
+    source = '直接读取本机任务记录' if live else '数据来自 runtime/ops/status.json'
     return _PAGE.replace('__TITLE__', 'AutoStory 值班台').replace(
+        '__REFRESH__', refresh).replace('__SCRIPT__', script).replace('__SOURCE__', source).replace(
         '__STYLE__', _STYLE).replace('__GENERATED__', esc(updated)).replace(
         '__VERSION__', esc(str(snapshot.get('version', '')))).replace(
         '__OVERALL__', esc(snapshot.get('overall', 'ok'))).replace(
@@ -691,15 +795,16 @@ _PAGE = """<!doctype html>
 <main>
 <header>
   <div><h1>AutoStory 值班台</h1>
-  <p class="sub">生成于 __GENERATED__ · 版本 __VERSION__ · 每 30 秒自动刷新</p></div>
+  <p class="sub">生成于 __GENERATED__ · 版本 __VERSION__ · __REFRESH__</p></div>
   <span class="overall __OVERALL__">__OVERALL_LABEL__</span>
 </header>
+<p class="alerts" id="notice" role="status" hidden></p>
 __ALERTS__
 <section class="grid">__CARDS__</section>
 __NEXT__
-<footer>__LINKS__ · <span class="hint">只读汇总，不操作模拟器 · 数据来自 runtime/ops/status.json</span></footer>
+<footer>__LINKS__ · <span class="hint">只读汇总，不操作模拟器 · __SOURCE__</span></footer>
 </main>
-<script>setTimeout(function () { location.reload(); }, 30000);</script>
+__SCRIPT__
 </body>
 </html>
 """
@@ -733,7 +838,7 @@ h2 { margin: 0; font-size: 16px; }
 .alert-icon { margin-right: 4px; }
 .new { display: inline-block; background: var(--warn); color: #171c19; font-size: 11px;
   border-radius: 4px; padding: 0 5px; margin-right: 6px; font-weight: 700; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 14px; }
 .card { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--line);
   border-radius: 10px; padding: 14px 16px; }
 .card.ok { border-left-color: var(--accent); }
@@ -747,6 +852,7 @@ h2 { margin: 0; font-size: 16px; }
 .card.warn .pill { color: var(--warn); }
 .card.error .pill { color: var(--err); }
 .message { margin: 10px 0 4px; }
+.message, .alerts, .task-alerts { overflow-wrap: anywhere; }
 .detail { color: var(--muted); font-size: 12.5px; margin: 4px 0; word-break: break-word; }
 .task-alerts { margin: 6px 0; padding-left: 18px; color: var(--warn); font-size: 12.5px; }
 .card-foot { display: flex; justify-content: space-between; gap: 10px; margin-top: 8px;
@@ -761,6 +867,14 @@ footer { margin-top: 30px; color: var(--muted); font-size: 12.5px; border-top: 1
   padding-top: 12px; }
 footer a { color: var(--accent); text-decoration: none; }
 .hint { margin-left: 6px; }
+@media (max-width: 540px) {
+  main { padding: 20px 14px; }
+  header { gap: 8px; }
+  h1 { font-size: 21px; }
+  .overall { padding: 5px 8px; font-size: 13px; }
+  .next li, .card-foot { flex-wrap: wrap; gap: 4px 10px; }
+  .next-note, .hint { display: block; width: 100%; margin: 0; }
+}
 """
 
 

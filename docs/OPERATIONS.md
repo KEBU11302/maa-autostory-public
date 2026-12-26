@@ -2,7 +2,21 @@
 
 [项目首页](../README.md) · [安装与关卡数据](USAGE.md) · [更新记录](../AutoStory/CHANGELOG.md)
 
-## 先离线查看
+## 打开实时值班台
+
+Windows 下双击 [打开值班台.cmd](../AutoStory/打开值班台.cmd) 或 [打开值班台.vbs](../AutoStory/打开值班台.vbs)。也可以在 AutoStory 目录运行下面的命令。
+
+```powershell
+python -X utf8 -m autostory.ops_view --open
+```
+
+浏览器每 10 秒重新读取本机任务记录。连接中断时保留上一帧并提示重试。服务只监听本机回环地址的临时端口，连续 3 分钟没有访问便退出。若浏览器休眠后无法恢复，重新打开值班台即可。这个入口不会启动游戏、接管任务、写入告警历史或发送 webhook。
+
+- 日常按各批次的 verified 累加核实场次。未核实的批次不计入胜场，部分完成会单独提示。
+- 银凇监控需另行运行。只有同一局且时间有效的记录才会显示战况和详情链接。监控超过 90 秒未更新会提示“监控过期”，无法据此判定游戏卡死。“进展待核实”表示监控发现长时间无进展，或缺少有效监控且探索状态已超过 13 分钟没有更新。请先核对画面和日志。
+- 静态报表和已打包的旧版 EXE 独立运行。更新源码后，重新打开本机实时入口即可使用新版。
+
+## 生成离线快照
 
 进入 AutoStory 目录，在已配置的 Python 环境中运行以下命令。
 
@@ -13,7 +27,7 @@ python -X utf8 -m autostory.ops status --json
 
 打开本地 `runtime/ops/index.html`。首次运行没有历史记录时，页面只能显示可读取的状态。持续刷新可运行 `python -X utf8 -m autostory.ops watch --interval 60`。退出进程后停止刷新。命令不会启动游戏。可选 webhook 默认关闭。若启用，请将地址保存在本地 `ops.json`，参见 [ops.example.json](../AutoStory/ops.example.json)。
 
-[observer.py](../AutoStory/autostory/observer.py) 提供独立的状态汇总函数，供离线分析。网页入口是 [ops.py](../AutoStory/autostory/ops.py)。告警不会自行唤醒外部 AI。
+[observer.py](../AutoStory/autostory/observer.py) 提供独立的状态汇总函数，供离线分析。[实时入口](../AutoStory/autostory/ops_view.py) 与 [离线报表](../AutoStory/autostory/ops.py) 共用同一套状态判断。告警不会自行唤醒外部 AI。
 
 ## 接入实际设备前
 

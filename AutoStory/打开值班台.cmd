@@ -1,8 +1,7 @@
 @echo off
 cd /d "%~dp0"
-if exist ".venv-gpu\Scripts\python.exe" (
-  ".venv-gpu\Scripts\python.exe" -X utf8 -m autostory.ops page
+if exist ".venv-gpu\Scripts\pythonw.exe" (
+  start "" ".venv-gpu\Scripts\pythonw.exe" -X utf8 -m autostory.ops_view --open
 ) else (
-  python -X utf8 -m autostory.ops page
+  start "" pythonw.exe -X utf8 -m autostory.ops_view --open
 )
-start "" "%~dp0runtime\ops\index.html"
