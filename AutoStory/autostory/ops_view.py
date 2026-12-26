@@ -5,26 +5,31 @@ import os
 import time
 from urllib.parse import unquote
 
-from . import ops
+from . import ops, review_page
 from .common import DATA
 
 
 REFRESH = """
+const interval = location.pathname === '/review' ? 60000 : 10000;
 async function refresh() {
   try {
-    const response = await fetch('/', {cache: 'no-store', signal: AbortSignal.timeout(8000)});
+    const response = await fetch(location.pathname, {cache: 'no-store', signal: AbortSignal.timeout(8000)});
     if (!response.ok) throw Error();
     const next = new DOMParser().parseFromString(await response.text(), 'text/html');
     const main = next.querySelector('main');
     if (!main || !main.querySelector('#notice')) throw Error();
+    for (const section of document.querySelectorAll('details[open][id]')) {
+      const replacement = next.getElementById(section.id);
+      if (replacement) replacement.open = true;
+    }
     document.querySelector('main').replaceWith(main);
   } catch {
     const notice = document.querySelector('#notice');
     notice.hidden = false;
-    notice.textContent = '暂时无法读取本机记录，已保留上次结果。10 秒后重试，若持续离线请重新打开值班台。';
-  } finally { setTimeout(refresh, 10000); }
+    notice.textContent = '暂时无法读取本机记录，已保留上次结果。稍后自动重试，若持续离线请重新打开值班台。';
+  } finally { setTimeout(refresh, interval); }
 }
-setTimeout(refresh, 10000);
+setTimeout(refresh, interval);
 """.encode('utf-8')
 REPORTS = {'/sami/银凇实时进度.html', '/blackflow/实时进度.html'}
 
@@ -55,9 +60,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         path = unquote(self.path)
         mime = 'text/html'
-        if path == '/':
+        if path in ('/', '/review'):
             try:
-                content = ops.render_html(ops.collect(data=self.server.data), live=True).encode()
+                if path == '/review':
+                    content = review_page.render(self.server.data).encode()
+                else:
+                    content = ops.render_html(ops.collect(data=self.server.data), live=True).encode()
             except (OSError, ValueError, TypeError, KeyError, OverflowError):
                 return self.send_error(503)
         elif path == '/refresh.js':

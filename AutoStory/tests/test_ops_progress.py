@@ -144,6 +144,17 @@ class ProgressTests(unittest.TestCase):
         self.put('care/20261227-08/result.json', state='done', spent=18)
         self.assertEqual(ops.care_task(self.data, self.now)['state_label'], '未执行')
 
+    def test_only_acknowledged_current_stop_suppresses_failure(self):
+        self.put('sami/state.json', state='blocked', message='已停止当前银凇连刷')
+        stopped = ops.sami_task(self.data, self.now)
+        self.assertEqual(stopped['state_label'], '已停止')
+        self.assertFalse(stopped['alerts'])
+        (self.data / 'sami/stop-current').touch()
+        self.put('sami/state.json', state='blocked', message='无法进入地图')
+        self.assertEqual(ops.sami_task(self.data, self.now)['severity'], 'warn')
+        self.monitor()
+        self.assertEqual(ops.sami_task(self.data, self.now)['severity'], 'running')
+
     def test_unverified_batch_warns_even_in_done_record(self):
         self.put('care/20261226-20/result.json', state='done', fights=[dict(requested=3, verified=0)])
         task = ops.care_task(self.data, self.now)
@@ -197,6 +208,10 @@ class ProgressTests(unittest.TestCase):
                 fresh = get('/')
                 self.assertIn('新结果&lt;script&gt;', fresh)
                 self.assertIn('/refresh.js', fresh)
+                self.assertIn('href="/review"', fresh)
+                self.assertIn('肉鸽复盘', get('/review'))
+                get('/review', 403, Host='example.test')
+                get('/review?path=worker.json', 404)
                 self.assertIn('fetch(', get('/refresh.js'))
                 get('/', 403, Host='example.test')
                 get('/', 403, **{'Sec-Fetch-Site': 'cross-site'})

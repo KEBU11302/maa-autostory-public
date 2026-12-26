@@ -496,6 +496,11 @@ def sami_task(data, moment):
     if (base / 'STOP').exists():
         return _task('sami', '银凇止境托管', 'info', '已停止', '已收到停止信号', updated=updated,
                      detail=detail)
+    # stop-current is a timestamped request scoped to one accepted run. A
+    # leftover file cannot decide the status of a newer exploration.
+    if kind == 'stopped' or (kind == 'blocked' and message == '已停止当前银凇连刷'):
+        return _task('sami', '银凇止境托管', 'info', '已停止', message or '探索已停止',
+                     updated=updated, detail=detail)
     parked = kind == 'blocked' and message.startswith('已保存银凇探索')
     if parked:
         if same_save:
@@ -773,7 +778,8 @@ def render_html(snapshot, *, live=False):
     script = ('<script src="/refresh.js"></script>' if live else
               '<script>setTimeout(function () { location.reload(); }, 30000);</script>')
     source = '直接读取本机任务记录' if live else '数据来自 runtime/ops/status.json'
-    return _PAGE.replace('__TITLE__', 'AutoStory 值班台').replace(
+    review_link = '<a class="task-link" href="/review">肉鸽复盘 →</a>' if live else ''
+    return _PAGE.replace('__TITLE__', 'AutoStory 值班台').replace('__REVIEW__', review_link).replace(
         '__REFRESH__', refresh).replace('__SCRIPT__', script).replace('__SOURCE__', source).replace(
         '__STYLE__', _STYLE).replace('__GENERATED__', esc(updated)).replace(
         '__VERSION__', esc(str(snapshot.get('version', '')))).replace(
@@ -794,7 +800,7 @@ _PAGE = """<!doctype html>
 <body>
 <main>
 <header>
-  <div><h1>AutoStory 值班台</h1>
+  <div><h1>AutoStory 值班台</h1>__REVIEW__
   <p class="sub">生成于 __GENERATED__ · 版本 __VERSION__ · __REFRESH__</p></div>
   <span class="overall __OVERALL__">__OVERALL_LABEL__</span>
 </header>
