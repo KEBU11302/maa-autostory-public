@@ -5,6 +5,7 @@ import json
 import time
 
 from .blackflow_stats import key
+from .blackflow_watch import MAP_STALL, REPEAT_STALL
 from .common import read_json, write_json
 
 TARGET = 5
@@ -158,6 +159,8 @@ def paused_floor(folder, result, serial):
     state = read_json(folder / "state.json", {})
     interrupted = state.get("state") == "stopped" and state.get("message") == "肉鸽已让行，保留当前探索"
     failed = state.get("state") == "error"
+    if failed and REPEAT_STALL in str(state.get("message")):
+        return None
     if (loop.get("current") != folder.name or not (interrupted or failed)
             or state.get("accepted_ns") not in (loop.get("resume_from_ns", loop.get("accepted_ns")), loop.get("accepted_ns"))
             or result.get("state") != state.get("state") or result.get("started") != 1
@@ -182,7 +185,15 @@ def paused_floor(folder, result, serial):
             return None
     if failed:
         lost_focus = state.get("message") == "设备或游戏不在前台"
-        if not (lost_focus or shop) and (event.get("details", {}).get("node_type") != "employ" or not employ_timeout(debug)):
+        if state.get("message") == MAP_STALL:
+            proof = read_json(folder / "idle_map.json", {})
+            if (result.get("mode") != "focused" or loop.get("mode") != "focused"
+                    or loop.get("state") != "running" or type(proof.get("accepted_ns")) is not int
+                    or proof.get("accepted_ns") != state.get("accepted_ns")
+                    or proof.get("route") != event.get("details") or not recent(folder / "idle_map.json")
+                    or (folder / "map_resumed.json").exists()):
+                return None
+        elif not (lost_focus or shop) and (event.get("details", {}).get("node_type") != "employ" or not employ_timeout(debug)):
             return None
     floor = event.get("details", {}).get("floor")
     if event.get("what") == "BlackFlowRoutingDecision" and type(floor) is int and 1 <= floor <= 5:

@@ -36,6 +36,18 @@ RANGE = ["益达", "元素", "新能", "高台输出", "速狙", "其他高台"]
 SECOND = ["机械师", "奶盾", "重装", "地面远程", "地面阻挡", "其他地面"]
 HEAL = ["单奶", "群奶", "奶"]
 VARIANTS = ("guard", "ranged", "native")
+DYNAMIC_STAGES = frozenset(("灌水贤者", "生存习性"))
+
+
+def dynamic_plan(name):
+    """Let MaaCore pick tiles. A ranked deploy_plan would bypass role selection."""
+    if name not in DYNAMIC_STAGES:
+        raise ValueError(name)
+    return dict(stage_name=name, role_order=["caster", "sniper"],
+                force_air_defense_when_deploy_blocking_num=dict(
+                    melee_num=1, air_defense_num=1, ban_medic=True))
+
+
 RANGED_ALTERNATIVES = {
     # Cover the lower road at x=6 within the carry's range.
     "灌水贤者": "64L 53L 72L 83L",
@@ -54,6 +66,8 @@ RANGED_ALTERNATIVES = {
 
 
 def alternate(name, variant, *, focused=False):
+    if variant == "dynamic" and focused and name in DYNAMIC_STAGES:
+        return fingerprint(dynamic_plan(name))
     if variant != "ranged":
         return None
     if focused and name == "灌水贤者":
@@ -89,6 +103,14 @@ def fingerprint(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
+def policy_id(maa):
+    # Resource updates can change MAA behavior without replacing the binary.
+    resource = Path(maa) / "resource"
+    return fingerprint([read_json(resource / name) for name in (
+        "roguelike/BlackFlow/recruitment.json", "roguelike/BlackFlow/strategy.json",
+        "tasks/Roguelike/base.json", "tasks/Roguelike/BlackFlow.json")])
+
+
 def candidates(maa, *, focused=False):
     resource = Path(maa) / "resource"
     theme = resource / "roguelike/BlackFlow"
@@ -110,6 +132,8 @@ def candidates(maa, *, focused=False):
         revision = fingerprint([layouts[0], variants])
         if positions := alternate(name, "ranged", focused=focused):
             variants["ranged"] = plan(name, "ranged", layouts[0], groups, positions)
+        if focused and name in DYNAMIC_STAGES:
+            variants["dynamic"] = dynamic_plan(name)
         yield name, revision, variants
 
 
@@ -183,7 +207,7 @@ def build_overlay(maa, root, choose, *, focused=False):
     manifest = {}
     for name, revision, variants in candidates(maa, focused=focused):
         v = choose(name, revision)
-        if v not in VARIANTS:
+        if v != "native" and v not in variants:
             raise ValueError(v)
         manifest[name] = {"variant": v, "revision": revision, "alternate": alternate(name, v, focused=focused)}
         if v != "native":

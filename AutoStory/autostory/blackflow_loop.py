@@ -15,6 +15,7 @@ import care
 import shift243 as shift
 from . import blackflow as bf
 from .blackflow_recovery import paused_floor, shop_timeout
+from .blackflow_watch import MAP_STALL
 from .blackflow_report import write_page
 from .common import (DATA, MAA, ROOT, DeviceLock, arm_stop_threshold,
                      check_stop, now, read_json, settings, write_json)
@@ -267,10 +268,11 @@ def single(folder, accepted, *, paused=False, adaptive=False):
             floor = paused_floor(folder, result, care.SERIAL)
             if not floor:
                 raise
-            if shop_timeout(folder):
+            interruption = read_json(folder / "state.json", {}).get("message")
+            if interruption != MAP_STALL and shop_timeout(folder):
                 print(now(), "行商购买确认超时，核实商店后离开", flush=True)
                 leave_stalled_shop(floor)
-            if read_json(folder / "state.json", {}).get("message") == "设备或游戏不在前台":
+            if interruption == "设备或游戏不在前台":
                 print(now(), "前台检测中断，等待原局地图", flush=True)
                 wait_for_map(folder, floor)
             print(now(), "核对原局地图后续接一次", flush=True)

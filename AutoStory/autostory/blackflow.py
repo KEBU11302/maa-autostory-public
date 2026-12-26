@@ -11,8 +11,10 @@ import uuid
 
 from . import workflow
 from . import blackflow_navigation as navigation
-from .blackflow_plans import adjust_routing, build_overlay, candidates, fingerprint, pace_defeat
+from .blackflow_plans import (DYNAMIC_STAGES, adjust_routing, build_overlay, candidates,
+                              dynamic_plan, fingerprint, pace_defeat, policy_id)
 from .blackflow_stats import focus_decision, key, samples, select, summarize
+from .blackflow_watch import MAP_STALL, ProgressWatch
 from .blackflow_recovery import TARGET, map_overlay, opening_overlay, retryable_map, retryable_opening
 from .common import (DATA, MAA, ROOT, DeviceLock, arm_stop_threshold, assert_gui_idle,
                      check_stop, log, now, read_json, write_json)
@@ -43,7 +45,8 @@ def profile_id(params, version):
 def focus_plan(history, params, version, maa, overlay=None):
     """Share one selector between the offline preview and a fresh loop child."""
     profile = profile_id(params, version)
-    past = list(samples(history, profile, TARGET, include_rejections=True, focused=True))
+    policy = policy_id(maa)
+    past = list(samples(history, profile, TARGET, include_rejections=True, focused=True, policy=policy))
     decisions = {}
 
     def choose(name, revision):
@@ -57,7 +60,7 @@ def focus_plan(history, params, version, maa, overlay=None):
         return decisions
     manifest = build_overlay(maa, overlay, choose, focused=True)
     for name, plan in manifest.items():
-        plan["decision"] = decisions[name]
+        plan.update(decision=decisions[name], policy=policy)
     return manifest
 
 
@@ -89,11 +92,15 @@ def binary_version():
 def process_run(folder, params, version, state, started_at, mode="adaptive"):
     manifest = read_json(folder / "manifest.json", {})
     locations = {}
+    dynamic = set()
     for path in (folder / "overlay/resource/roguelike/BlackFlow/autopilot").glob("*.json"):
         plan = read_json(path)
         if plan and plan.get("stage_name") == path.stem and path.stem in manifest:
-            locations[path.stem] = [step["location"] for step in plan["deploy_plan"]
-                                    for _ in step["groups"]]
+            if path.stem in DYNAMIC_STAGES and plan == dynamic_plan(path.stem):
+                dynamic.add(path.stem)
+            else:
+                locations[path.stem] = [step["location"] for step in plan.get("deploy_plan", [])
+                                        for _ in step["groups"]]
     path = folder / "events.ndjson"
     events = []
     if path.exists():
@@ -102,7 +109,7 @@ def process_run(folder, params, version, state, started_at, mode="adaptive"):
     debug = folder / "maa/debug/asst.log"
     if debug.is_file():
         with debug.open(encoding="utf8", errors="replace") as f:
-            summary = summarize(events, f, manifest, locations)
+            summary = summarize(events, f, manifest, locations, dynamic=dynamic)
     else:
         summary = summarize(events, (), manifest)
     opener = params["core_char_list"][0]["name"]
@@ -114,6 +121,8 @@ def process_run(folder, params, version, state, started_at, mode="adaptive"):
             # Optional HUD analysis must never discard the callback/settlement evidence.
             summary["hp_error"] = str(error)
     entry = read_json(folder / "entry.json", {})
+    if manifest and (policy := next(iter(manifest.values())).get("policy")):
+        summary["policy"] = policy
     summary.update(entry_difficulty=entry.get("difficulty"), route=entry.get("route", "standard"),
                    state=state, mode=mode, started_at=started_at, version=version, opener=opener,
                    profile=profile_id(params, version), core_seen=opener in summary["opening_recruits"],
@@ -165,6 +174,8 @@ def run_one(folder, args):
     mode = "native" if args.native else ("focused" if continuous else "adaptive")
     if resume:
         previous = read_json(folder / "result.json", {})
+        if mode == "focused" and previous.get("policy") and previous["policy"] != policy_id(MAA):
+            raise RuntimeError("黑流资源已变化，停止续接并保留原局")
         if (not history or history[-1] != previous or previous.get("version") != version
                 or previous.get("mode") != mode or read_json(folder / "params.json") != params):
             raise RuntimeError("无法核对同一局的断点，保留现场")
@@ -223,6 +234,10 @@ def run_one(folder, args):
         def choose(name, revision):
             return "native" if args.native else select(past, name, revision)
         manifest = build_overlay(MAA, folder / "overlay", choose)
+        if continuous:
+            policy = policy_id(MAA)
+            for entry in manifest.values():
+                entry["policy"] = policy
     if not resume:
         write_json(folder / "manifest.json", manifest)
     if not manifest:
@@ -239,6 +254,7 @@ def run_one(folder, args):
     core = None
     last, progress, repeats, starts = 0, time.monotonic(), 0, 0
     battle, fighting, captured = -1, False, 0
+    watch = ProgressWatch() if mode == "focused" else None
     if resume:
         starts = 1
         ident["started"] = previous["started_at"]
@@ -296,6 +312,8 @@ def run_one(folder, args):
             message = {"MissionCompletedFlag": "单关通过", "MissionFailedFlag": "等待结算",
                        "RoguelikeSettlement": "已读取本局结算"}[k]
         if e["msg"] == 20002:
+            if watch and not fighting:
+                watch.action(k, data.get("action"), time.monotonic())
             repeats = repeats + 1 if k == "NextLevel" else 0
             if repeats >= 12:
                 raise RuntimeError("连续识别楼层，保留现场")
@@ -303,11 +321,18 @@ def run_one(folder, args):
                  "StageInfoError", "RoguelikeSettlement", "MissionFailedFlag2", "MissionFailedFlag",
                  "MissionCompletedFlag"):
             progress = time.monotonic()
+            if watch:
+                watch.reset(data if k == "BlackFlowRoutingDecision" else None, progress)
             item = {field: e[field] for field in ("time", "msg", "taskchain", "details", "what") if field in e}
             updated = True
             with (folder / "events.ndjson").open("a", encoding="utf8") as out:
                 out.write(json.dumps(item, ensure_ascii=False) + "\n")
             log("黑流树海 " + k + " " + message)
+
+    def map_still_idle(floor):
+        titles = read_json(MAA / "resource/tasks/Roguelike/BlackFlow.json")["BlackFlow@Roguelike@NextLevel"]["text"]
+        return (len(titles) >= floor and navigation.idle_map(vision, d.shot(), titles[floor - 1])
+                and foreground(d) == GAME)
 
     def poll():
         nonlocal last, captured
@@ -323,6 +348,13 @@ def run_one(folder, args):
             last = t
             if not d.ready() or foreground(d) != GAME:
                 raise RuntimeError("设备或游戏不在前台")
+            if watch and not fighting:
+                reason = watch.check(t, map_still_idle)
+                if reason:
+                    if reason == MAP_STALL:
+                        write_json(folder / "idle_map.json", dict(
+                            accepted_ns=args.accepted, route=watch.route))
+                    raise RuntimeError(reason)
             if fighting and captured < 100:
                 from .blackflow_hp import capture
                 capture(folder, battle, d.shot(), time.time_ns())
