@@ -390,7 +390,7 @@ def overlay_rules(ticket):
     return nodes, rules, config[prefix+"NextLevel"]["text"]
 
 
-def run(*, from_home=False):
+def run(*, from_home=False, adaptive=False):
     check()
     cfg = settings()
     care.need(not task_running(DATA) and cfg["device"] == care.SERIAL and
@@ -447,6 +447,7 @@ def run(*, from_home=False):
     last = progress = time.monotonic()
     starts = int(bool(ticket))
     settlement = None
+    watch, fighting = None, False
     message = f"银凇止境 · 挑战自然 {target}" if not ticket else "续接原局"
 
     def update(state):
@@ -458,6 +459,8 @@ def run(*, from_home=False):
         check()
         if loop.shift.busy():
             raise UserActive("模拟器正在使用，已停止银凇")
+        if watch and not fighting and watch.repeated(time.monotonic()):
+            raise RuntimeError("银凇操作持续重复，停止并保留现场")
         if time.monotonic() - progress > 780:
             raise RuntimeError("探索长时间无进展")
         if time.monotonic() - last > 6:
@@ -465,11 +468,13 @@ def run(*, from_home=False):
             last = time.monotonic()
 
     def hook(e):
-        nonlocal starts, progress, message, settlement
+        nonlocal starts, progress, message, settlement, fighting
         if (e.get("msg") == 20001 and e.get("taskchain") == "Roguelike"
                 and e.get("details", {}).get("task") in nodes and reservation()):
             raise YieldMap()
         k = key(e)
+        if watch and not fighting and k and e.get("msg") == 20002:
+            watch.action(k, (e.get("details") or {}).get("action"), time.monotonic())
         if k in ("SamiFormationGuard", "SamiSkillGuard"):
             with (folder / "guard.ndjson").open("a", encoding="utf8") as stream:
                 print(json.dumps(e, ensure_ascii=False), file=stream)
@@ -491,18 +496,33 @@ def run(*, from_home=False):
             record_settlement(e, ident["run_id"])
         if k != "NextLevel":
             progress = time.monotonic()
+            fighting = k == "StageInfo"
+            if watch:
+                watch.reset(None, progress)
         message = k + " " + str(e.get("details", {}).get("name", ""))
         with (folder / "events.ndjson").open("a", encoding="utf8") as stream:
             print(json.dumps(e, ensure_ascii=False), file=stream)
         update("running")
 
+    prepared = None
+    if adaptive or (ticket and re.fullmatch("[a-f0-9]{32}", ticket["run_id"])
+                    and (BASE / ticket["run_id"] / "rogue_plan.json").is_file()):
+        from . import rogue_policy
+        native, reason = sami_native.resolve_native()
+        prepared = rogue_policy.prepare(folder, MAA, params, rogue_policy.file_version(
+            (native or MAA) / "MaaCore.dll"), ticket)
+        if prepared:
+            from .rogue_watch import ProgressWatch
+            watch = ProgressWatch()
+            print(now(), "银凇优先开局核心", "、".join(prepared[0]["selected"]) or "沿用原版作业", flush=True)
     core = None
     write_claim(DATA, ident)
     try:
         workflow.begin(ident["run_id"], "Sami")
         nodes, rules, floors = overlay_rules(ticket)
         write_json(folder / "overlay/resource/tasks/sami_resume.json", rules)
-        native, reason = sami_native.resolve_native()
+        if not prepared:
+            native, reason = sami_native.resolve_native()
         write_json(folder / "engine.json", {"path": str(native or MAA), "reason": reason})
         print(now(), "银凇内核", native or MAA, reason, flush=True)
         core = Core(d, user_dir=folder / "maa", overlay=folder / "overlay", native_home=native)
@@ -566,13 +586,18 @@ def run(*, from_home=False):
         try:
             if core:
                 core.close()
+            if prepared and core:
+                try:
+                    rogue_policy.record(folder, prepared)
+                except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                    print(now(), "本段部署证据不完整，跳过学习", exc, flush=True)
             workflow.end("finished" if not sys.exc_info()[0] else "error", message)
         finally:
             clear_claim(DATA, ident["run_id"])
     return 0
 
 
-def worker(from_home):
+def worker(from_home, *, adaptive=False):
     # Wait without holding either game lock once the previous run yielded.
     while reservation() and (from_home or (BASE / "yielded").exists()):
         check()
@@ -581,7 +606,7 @@ def worker(from_home):
         check()
         time.sleep(10)
     with TaskLock(task_lock_path(DATA)), DeviceLock():
-        return run(from_home=from_home)
+        return run(from_home=from_home, adaptive=True) if adaptive else run(from_home=from_home)
 
 
 def main(argv=None):
@@ -589,14 +614,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("worker_ns", type=int, nargs="?", help=argparse.SUPPRESS)
     parser.add_argument("--from-home", action="store_true", help="首次也允许从已核实的游戏首页进入银凇")
+    parser.add_argument("--adaptive", action="store_true", help="按同难度战绩优化原作业核心干员顺序")
+    parser.add_argument("--preview", action="store_true", help="只读预览银凇新局选策")
     args = parser.parse_args(argv)
+    if args.preview:
+        from . import rogue_policy
+        target = difficulty_state()["target"]
+        native, _ = sami_native.resolve_native()
+        return rogue_policy.preview_sami(BASE, MAA, run_params({}, target), native or MAA)
     accepted = args.worker_ns if args.worker_ns is not None else time.time_ns()
     ACCEPTED_NS = accepted
     arm_stop_threshold(accepted)
     BASE.mkdir(exist_ok=True)
     if args.worker_ns is not None:
         try:
-            return worker(args.from_home)
+            return worker(args.from_home, adaptive=True) if args.adaptive else worker(args.from_home)
         except InterruptedError as exc:
             print(now(), str(exc), flush=True)
             return 10
@@ -613,6 +645,8 @@ def main(argv=None):
                 continue
             care.need(shutil.disk_usage(BASE).free > 2 * 1024**3, "磁盘不足")
             command = [sys.executable, "-X", "utf8", "-u", "-m", "autostory.sami_loop", str(accepted)]
+            if args.adaptive:
+                command.append("--adaptive")
             if allow_home:
                 command.append("--from-home")
             rc = subprocess.call(command, cwd=ROOT)

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-from .blackflow_stats import key, summarize
+from .rogue_evidence import key, summarize
 
 LIMIT = 120
 THEMES = {'sami': '银凇止境', 'blackflow': '黑流树海'}

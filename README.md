@@ -14,6 +14,7 @@ git clone https://github.com/KEBU11302/maa-autostory-public.git
 
 - 双击 [打开值班台.cmd](AutoStory/打开值班台.cmd)，每 10 秒查看任务进度、代理核实场次和银凇战况。也可生成[离线快照](docs/OPERATIONS.md#生成离线快照)。
 - 在值班台打开[肉鸽复盘](docs/OPERATIONS.md#肉鸽复盘)，按关卡查看失败次数、结算难度、计划首发与换层异常。
+- [六主题集成战略入口](AutoStory/ROGUELIKE.md) 可只读预览候选作业。傀影、水月、萨卡兹和界园从已核实的空闲入口启动，银凇与黑流各自提供自适应连刷。
 - [银凇止境](AutoStory/autostory/sami_loop.py) 支持在已识别的地图节点存档让行，并在恢复时复核主题、楼层和地图。
 - [日常托管](AutoStory/care.py) 与 [基建轮班](AutoStory/shift243.py) 共享时间窗口。需要自行配置本地模板及班表。
 
