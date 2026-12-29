@@ -54,6 +54,13 @@ class Core:
             d=json.loads(details.decode('utf-8'))
             event={'time':now(),'msg':msg,**d}
             self.events.append(event)
+            # The native callback may precede the next poll by hundreds of
+            # milliseconds. Persist a stop marker before the normal drain.
+            terminal = getattr(self, "rogue_terminal", None)
+            if terminal is not None and d.get("taskchain") == "Roguelike" and msg in (20002, 20003):
+                from .rogue_checkpoint import TERMINAL, key
+                if key(event) in TERMINAL:
+                    write_json(terminal, {"at": event["time"], "event": key(event)})
             # Never forward ReportRequest: no telemetry or uploads from this helper.
             if msg != 30000:
                 with (DATA/'core-events.ndjson').open('a',encoding='utf-8') as f:f.write(json.dumps(event,ensure_ascii=False)+'\n')

@@ -1,7 +1,11 @@
 """Run native Sami one verified entrance at a time."""
 import argparse
+import datetime as dt
 import json
 import re
+import os
+import traceback
+from contextlib import nullcontext
 import shutil
 import subprocess
 import sys
@@ -12,14 +16,21 @@ import care
 from . import blackflow_loop as loop, blackflow_navigation as nav, workflow
 from .blackflow_stats import key
 from .common import DATA, ROOT, MAA, DeviceLock, arm_stop_threshold, now, settings, write_json, read_json
-from .core import Core
-from . import sami_native
-from .runtime_state import TaskLock, clear_claim, make_identity, task_lock_path, task_running, write_claim
+from .core import Core, CoreTaskError
+from . import sami_native, sami_network as network
+from .sami_input import InputWatch
+from . import rogue_host as host, rogue_supervisor as supervisor
+from .runtime_state import TaskBusy, TaskLock, clear_claim, make_identity, task_lock_path, task_running, write_claim
 
 BASE = DATA / "sami"
 MAX_DIFFICULTY = 15
+CONFIRM_LIMIT = 6
+BOONS_LIMIT = 3
+SAMI_BEGIN = "Sami@Roguelike@Begin"
 DIFFICULTY_STATE = BASE / "difficulty.json"
 ACCEPTED_NS = None
+ATTEMPT = os.environ.get("AUTOSTORY_ROGUE_ATTEMPT", "")
+RESTORE = os.environ.get("AUTOSTORY_ROGUE_RESTORE", "")
 PARAMS = dict(theme="Sami", mode=0, difficulty=-1, squad="指挥分队", roles="稳扎稳打",
               core_char_list=[dict(name="维什戴尔", use_support=True)], starts_count=1,
               use_nonfriend_support=True,
@@ -35,6 +46,7 @@ def reservation():
 
 
 def check():
+    supervisor.check_parent()
     loop.check()
     if (BASE / "STOP").exists():
         raise InterruptedError("已暂停银凇探索")
@@ -184,14 +196,14 @@ def stable_entry_step(d, v, expected):
     raise RuntimeError(f"无法连续确认银凇导航步骤 {expected}，保留现场")
 
 
-def reenter(d, v, im):
+def reenter(d, v, im, *, before_input=check):
     initial = nav.step(v, im)
     steps = (2,) if initial and initial[0] == 2 else (1, 2)
     if steps[0] == 1:
         care.balance(im)
     for expected in steps:
         action = stable_entry_step(d, v, expected)
-        check()
+        before_input()
         d.tap(*action[1:], 2)
     def themes():
         texts = v.texts(d.shot())
@@ -199,7 +211,7 @@ def reenter(d, v, im):
             ("集成战略", (100, 450, 345, 545)), ("查看全部主题", (405, 460, 635, 550)),
             ("长期探索", (720, 620, 945, 714))))
     care.need(themes() and themes(), "未确认主题列表入口")
-    check()
+    before_input()
     d.tap(490, 504, 2)
     def cards():
         texts = v.texts(d.shot())
@@ -211,7 +223,7 @@ def reenter(d, v, im):
         row, second = cards(), cards()
         hits = [x for title, x in row if title == "科考记录"]
         again = [x for title, x in second if title == "科考记录"]
-        check()
+        before_input()
         if len(hits) == len(again) == 1 and abs(hits[0]-again[0]) <= 6:
             d.tap(hits[0], 415, 3)
             return
@@ -229,43 +241,419 @@ def reenter(d, v, im):
 def saved_portal(v, im, ticket):
     labels = portal_labels(v, im)
     floor = cv2.resize(im[420:465, 1080:1240], None, fx=4, fy=4)
-    return ({"科考记录", "继续探索", "放弃本次探索", ticket["date"]} <= labels
-            and [t["text"] for t in v.texts(floor) if t["score"] > .8] == [ticket["floor"]]
-            and level_of(v, im) is not None)
+    if (not {"科考记录", "继续探索", "放弃本次探索", ticket["date"]} <= labels
+            or (ticket.get("legacy_limit") and "开始探索" in labels)
+            or [t["text"] for t in v.texts(floor) if t["score"] > .8] != [ticket["floor"]]):
+        return False
+    displayed = level_of(v, im)
+    return displayed is not None and ticket.get("difficulty", displayed) in (-1, displayed)
+
+
+def limit_portal(v, frame, evidence):
+    if frame.shape[:2] != (720, 1280) or not saved_portal(v, frame, evidence):
+        return False
+    texts = v.texts(frame)
+    return (not nav.blocked_overlay(texts)
+            and not any(w in t["text"] for w in ("是否", "登录", "重试", "放弃招募", "确认") for t in texts)
+            and bool(nav.fixed_regions(texts, (
+                ("继续探索", (980, 550, 1280, 718)), ("放弃本次探索", (975, 289, 1278, 392)),
+                (evidence["date"], (1060, 380, 1265, 432)),
+                (evidence["floor"], (1080, 420, 1260, 469))))))
+
+
+def recover_legacy_portal(d, v, evidence, prior):
+    """One bounded transition under the existing task and device locks. Never start a run."""
+    proof = BASE / "legacy" / evidence["run_id"]
+    with InputWatch() as inputs:
+        def guard():
+            check()
+            d.guard()
+            care.need(not inputs.active.is_set() and not reservation() and not task_running(DATA)
+                      and not (BASE / "resume.json").exists() and read_json(BASE / "state.json") == prior,
+                      "原局或操作权变化，保留现场")
+
+        guard()
+        other = d.shot()
+        care.need(limit_portal(v, other, evidence), "旧存档二次核对失败")
+        proof.mkdir(parents=True, exist_ok=False)
+        write_json(proof / "prior.json", prior)
+        care.need(cv2.imwrite(str(proof / "portal.png"), other), "无法保存旧存档入口证据")
+        guard()
+        d.tap(1136, 616, 4)
+        guard()
+        resume = recover_recruit(d, v, proof, evidence["date"], evidence["floor"], inputs)
+        care.need(resume and resume["run_id"] == evidence["run_id"], "旧存档画面未确认，停止操作")
+        guard()
+        token = dict(evidence, **resume)
+        write_json(proof / "recovery.json", token)
+        write_json(BASE / "resume.json", token)
+        write_json(BASE / "state.json", dict(prior, state="blocked", updated=now(),
+                                           message="原任务达到招募次数上限，已核对存档并等待续接"))
+        print(now(), "已恢复旧存档续接记录", token["floor"], token["live"], flush=True)
+
+
+def has_floor_header(texts, floor):
+    # OCR can merge temperature digits with the name and misread 昧 as 味.
+    return any(560 < t["x"] < 750 and t["y"] < 100
+               and t["text"].replace("味明冻土", "昧明冻土").endswith(floor) for t in texts)
 
 
 def live_scene(texts, floors):
     if nav.blocked_overlay(texts) or any(word in t["text"] for t in texts for word in
             ("是否", "重试", "重新登录", "放弃探索", "不要了", "确认离开", "验证")):
         return None
-    # Full-frame OCR can merge the board icon and misread 昧 as 味.
+    # Full-frame OCR can merge the board icon with its label.
     texts = [dict(t, text="密文板") if t["text"] == "?密文板" else t for t in texts]
-    hits = [f for f in floors if any(t["text"].replace("味明冻土", "昧明冻土").endswith(f)
-                                    and 560 < t["x"] < 750
-                                    and t["y"] < 100 for t in texts)]
+    hits = [f for f in floors if has_floor_header(texts, f)]
     if len(hits) != 1 or not nav.fixed_regions(texts, (
             ("目标生命值", (145, 0, 300, 65)), ("密文板", (715, 630, 910, 715)),
             ("编队", (1010, 635, 1160, 720)))):
         return None
     if nav.fixed_regions(texts, (("已领取所有奖励", (500, 395, 785, 469)),)):
         return hits[0], "collected"
-    if any(t["text"] in ("作战", "紧急作战", "得偿所愿", "不期而遇", "诡意行商", "险路恶敌")
-           and 120 < t["y"] < 610 for t in texts):
+    fog_rows = [t["y"] for t in texts if t["text"] == "诡秘的预感"
+                and t["score"] >= .9 and 120 < t["y"] < 610]
+    if (fog_rows and max(fog_rows) - min(fog_rows) >= 60) or any(
+            t["text"] in ("作战", "紧急作战", "得偿所愿", "不期而遇", "诡意行商", "险路恶敌")
+            and 120 < t["y"] < 610 for t in texts):
         return hits[0], "map"
     return None
 
 
-def live_ticket(d, v, folder, date, floors):
+def formation_editor(v, im):
+    texts = v.texts(im)
+    return bool(not nav.blocked_overlay(texts)
+                and not any(word in t["text"] for t in texts for word in
+                            ("是否", "重试", "登录", "放弃", "验证", "断开"))
+                and nav.fixed_regions(texts, (("密文板", (300, 630, 490, 714)),
+                                              ("清空选择", (840, 630, 1050, 715)),
+                                              ("确认", (1060, 630, 1275, 715)),
+                                              ("技能", (0, 285, 175, 385))))
+                and any(t["text"] == "维什戴尔" and t["score"] >= .90
+                        and 360 < t["x"] < 1260 and 90 < t["y"] < 625 for t in texts))
+
+
+def ready_formation(v, im, *, empty=False):
+    texts = v.texts(im)
+    if empty:
+        count = v.texts(cv2.resize(im[663:706, 160:243], None, fx=3, fy=3))
+        roster = (len(count) == 1 and count[0]["score"] >= .95
+                  and re.fullmatch(r"0/(?:[1-9]|1[0-2])", count[0]["text"].strip()))
+    else:
+        roster = any(t["text"] == "维什戴尔" and t["score"] >= .9
+                     and 90 < t["y"] < 625 for t in texts)
+    return bool(not nav.blocked_overlay(texts)
+                and not any(word in t["text"] for t in texts for word in
+                            ("是否", "重试", "登录", "放弃", "验证", "断开"))
+                and nav.fixed_regions(texts, (("快捷编队", (850, 0, 1190, 95)),
+                                              ("开始行动", (920, 605, 1279, 720)),
+                                              ("编队上限", (0, 640, 165, 720))))
+                and roster
+                and v.match(im, "Roguelike@QuickFormation", (817, 0, 402, 146), .93)
+                and v.match(im, "Roguelike@StartAction", (930, 582, 350, 138), .93))
+
+
+def formation_floor(events, fallback):
+    # ReturnToMap and StageEnterBattleAgain are pre-action steps in this chain.
+    last = next((key(e) for e in reversed(events) if e.get("msg") == 20002 and key(e)
+                 and key(e) not in ("ReturnToMap", "StageEnterBattleAgain")), "")
+    if last not in ("FormationConfirm", "QuickFormation"):
+        return None
+    return next((e["details"].get("result", {}).get("text") for e in reversed(events)
+                 if key(e) == "NextLevel"), fallback)
+
+
+def same_interruption(a, b, scene):
+    if a.shape != b.shape:
+        return False
+    diff = cv2.absdiff(a, b)
+    if scene == "empty":
+        # Empty slots pulse. Compare the two fixed control bars; OCR also checks 0/N.
+        return diff[:75].mean() < 5 and diff[646:].mean() < 5
+    return diff.mean() <= 5
+
+
+def live_ticket(d, v, folder, date, floors, formation=None):
     # After stopping MaaCore only observe. Never send input during the handoff.
     if (BASE / "resume.json").exists() or care.startup.foreground(d) != care.startup.GAME:
         return None
     im = d.shot()
-    scene = live_scene(v.texts(im), floors)
-    if not scene or cv2.absdiff(im, d.shot()).mean() > 5:
+    if formation in floors and ready_formation(v, im):
+        scene = (formation, "formation")
+    elif formation in floors and formation_editor(v, im):
+        scene = (formation, "editor")
+    elif formation in floors and ready_formation(v, im, empty=True):
+        scene = (formation, "empty")
+    else:
+        scene = live_scene(v.texts(im), floors)
+    if not scene or not same_interruption(im, d.shot(), scene[1]):
         return None
     if not cv2.imwrite(str(folder / "interrupted.png"), im):
         return None
     return dict(run_id=folder.name, date=date, floor=scene[0], live=scene[1], after=time.time()+100)
+
+
+def stalled_floor(error, ticket):
+    """Recover only a failed NextLevel transition, once until another node completes."""
+    if error.task != "Roguelike" or any(e.get("msg") in (0, 1) for e in error.events):
+        return None
+    events = [e for e in error.events if e.get("taskchain") == error.task
+              and e.get("taskid") == error.task_id]
+    failures = [e for e in events if e.get("msg") == 20000]
+    if (not failures or failures[-1].get("pre_task") != "Sami@Roguelike@NextLevel"
+            or not any(e.get("msg") == 10000 for e in events)):
+        return None
+    completed = [e for e in events if key(e)]
+    if not completed or key(completed[-1]) != "NextLevel":
+        return None
+    if ticket.get("level_retry") and not any(key(e) in (
+            "CloseEvent", "MissionCompletedFlag", "GetDropCompleted") for e in completed):
+        return None
+    return completed[-1]["details"].get("result", {}).get("text")
+
+
+def recover_map(d, v, folder, date, floors, error, ticket):
+    floor = stalled_floor(error, ticket)
+    if floor not in floors:
+        return None
+    check()
+    d.guard()
+    resume = live_ticket(d, v, folder, date, [floor])
+    if not resume or resume["live"] != "map" or not saved_interruption(v, d.shot(), resume):
+        return None
+    check()
+    d.guard()
+    return dict(resume, after=time.time(), level_retry=True)
+
+
+def recruit_floor(events, ticket, floors):
+    """Only retry a post-battle recruitment in this worker's own Sami chain."""
+    chain = [e for e in events if e.get("taskchain") == "Roguelike"]
+    starts = [e.get("taskid") for e in chain if e.get("msg") == 10001]
+    if (len(starts) != 1 or type(starts[0]) is not int or starts[0] <= 0
+            or any(e.get("msg") in (0, 1, 10000) for e in events)
+            or any(e.get("taskid") != starts[0] or key(e) == "RoguelikeSettlement" for e in chain)):
+        return None
+    steps = [e for e in chain if e.get("msg") == 20002 and e.get("first") == [SAMI_BEGIN]
+             and key(e) != "NextAfterLoadingText"]
+    names = [key(e) for e in steps]
+    if (not names or names[0] != "Begin" or names.count("Begin") != 1
+            or names.count("StartExplore") != int(not ticket)):
+        return None
+    # exec_times accumulates across ALL recruits. Count only the final streak.
+    end = len(names)
+    while end and names[end-1] == "RecruitWithoutButton":
+        end -= 1
+    limit = next((e for e in reversed(chain) if e.get("msg") in (20002, 20003)), {})
+    exhausted = (len(names) - end == 10 and key(limit) == "ExceededLimit"
+                 and limit.get("first") == [SAMI_BEGIN]
+                 and limit.get("details", {}).get("task") == "RecruitWithoutButton"
+                 and limit["details"].get("exec_times") == limit["details"].get("max_times") == 10)
+    start = end
+    while start and names[start-1] == "ChooseOperConfirm":
+        start -= 1
+    if (start < 2 or end == start or (end - start < CONFIRM_LIMIT and not exhausted)
+            or names[start-2:start] != ["ChooseOperFlag", "ChooseOper"]):
+        return None
+    # No inherited win. Only a new battle in this worker renews the retry.
+    floor = ticket.get("floor")
+    phase = None
+    for e in chain:
+        if e is steps[start-2]:
+            break
+        task = key(e)
+        if task == "StageInfo":
+            phase = "battle" if e.get("details", {}).get("name") else None
+        elif task == "RoguelikeCombatEnd":
+            phase = "end" if phase == "battle" else None
+        elif e.get("first") != [SAMI_BEGIN]:
+            continue
+        elif task == "NextLevel":
+            floor = e["details"].get("result", {}).get("text")
+            phase = None
+        elif task == "MissionCompletedFlag":
+            phase = "won" if phase == "end" else None
+        elif task == "DropsFlag" and phase == "won":
+            phase = "rewards"
+        # StartAction completes *after* the combat plugin returns on guard1.
+        elif task in ("GetDropCompleted", "StageEnterBattleAgain", "MissionFailedFlag", "GamePass"):
+            phase = None
+    return floor if phase == "rewards" and floor in floors else None
+
+
+def reward_scene(v, im, floor):
+    """Distinguish in-run recruit, loot and map. A matching button alone is ambiguous."""
+    if im.shape[:2] != (720, 1280):
+        return None
+    texts = v.texts(im)
+    if nav.blocked_overlay(texts) or any(word in t["text"] for t in texts for word in (
+            "是否", "重试", "登录", "断开", "验证", "提交", "至神经", "放弃探索", "放弃招募", "确认离开",
+            "开始探索", "继续探索", "探索结束", "选择助战", "初始招募")):
+        return None
+    if v.match(im, "Roguelike@ChooseOperConfirm", (1016, 602, 264, 118), .93):
+        # The opening support picker has the same confirm button, but no board.
+        labels = [dict(t, text="密文板") if t["text"] == "?密文板" else t for t in texts]
+        if (not any(t["text"] in ("目标生命值", "编队") for t in texts)
+                and nav.fixed_regions(labels, (("希望", (435, 0, 560, 69)),
+                                               ("技能", (0, 286, 170, 382)),
+                                               ("分支+", (179, 275, 360, 390)),
+                                               ("密文板", (300, 630, 480, 713)),
+                                               ("确认招募", (1060, 630, 1275, 715))))
+                and any(t["text"] == "招募" and t["score"] >= .90
+                        and 420 < t["x"] < 1260 and 95 < t["y"] < 610 for t in texts)):
+            return "recruit"
+        return None
+    if not has_floor_header(texts, floor):
+        # The temperature and the final glyph of 积冰岩骸 can merge in fog.
+        # Require the complete name, never a prefix match or a guessed floor.
+        if floor != "积冰岩骸" or not any(t["text"].endswith("积冰岩")
+                and 560 < t["x"] < 750 and t["y"] < 100 for t in texts):
+            return None
+        badge = v.texts(cv2.resize(im[39:95, 625:738], None, fx=4, fy=4))
+        if len(badge) != 1 or badge[0]["text"] != floor or badge[0]["score"] < .9:
+            return None
+        texts = [*texts, dict(text=floor, x=681, y=67, score=badge[0]["score"])]
+    if any("不要了" in t["text"] and "走了" in t["text"] for t in texts):
+        if (v.match(im, "Roguelike@DropsFlag", (875, 601, 152, 119), .91)
+                and any(t["text"] in ("收下", "选择") and t["score"] >= .9
+                        and 470 < t["y"] < 590 for t in texts)):
+            return "loot"
+        return None
+    scene = live_scene(texts, [floor])
+    return scene[1] if scene else None
+
+
+def recover_recruit(d, v, folder, date, floor, inputs):
+    """Read only, after MaaCore has stopped. Never click the previous selection."""
+    def guard():
+        check()
+        d.guard()
+        care.need(not inputs.active.is_set() and not (BASE / "resume.json").exists()
+                  and care.startup.foreground(d) == care.startup.GAME, "招募复核被打断，保留现场")
+
+    guard()
+    im = d.shot()
+    scene = reward_scene(v, im, floor)
+    if not scene:
+        return None
+    time.sleep(.45)
+    guard()
+    current = d.shot()
+    if not same_interruption(im, current, scene) or reward_scene(v, current, floor) != scene:
+        return None
+    guard()
+    if not cv2.imwrite(str(folder / "interrupted.png"), current):
+        return None
+    return dict(run_id=folder.name, date=date, floor=floor, live=scene,
+                recruit_retry=True, after=time.time()+5)
+
+
+def supporter_result(v, frame, identity):
+    if not identity or frame is None or frame.shape[:2] != (720, 1280):
+        return False
+    full = v.texts(frame)
+    if (nav.blocked_overlay(full) or any(t["text"] in ("希望", "确认招募", "重试", "继续探索", "开始探索")
+                                        or "提交" in t["text"] or "是否" in t["text"] for t in full)):
+        return False
+    panel = cv2.resize(frame[460:640, 490:970], None, fx=2, fy=2)
+    labels = [t for t in v.texts(panel) if t["score"] >= .93]
+    name, english = identity
+    return bool(nav.fixed_regions(labels, (
+        ("SUPPORTER", (5, 0, 480, 150)), ("辅助", (10, 85, 490, 250)),
+        (name, (410, 0, 950, 235)), (english, (390, 180, 950, 350)))))
+
+
+def finish_delayed_recruit(d, v, folder, ticket, inputs, events):
+    from . import sami_legacy
+    if (type(ticket.get("difficulty")) is not int or not 0 <= ticket["difficulty"] <= MAX_DIFFICULTY
+            or not sami_legacy.delayed_recruit(events, ticket, CONFIRM_LIMIT)):
+        return None
+    identity = sami_legacy.chosen_supporter(folder, read_json(MAA / "resource/battle_data.json")["chars"])
+    evidence = folder / "promotion.png"
+    if not identity:
+        return None
+
+    def guard():
+        check()
+        d.guard()
+        care.need(not inputs.active.is_set() and not reservation() and not (BASE / "resume.json").exists(),
+                  "招募结果复核被打断，保留现场")
+
+    # Only dismiss a positively identified, completed promotion. Never tap the recruit button.
+    for _ in range(0 if evidence.exists() else 8):
+        guard()
+        frame = d.shot()
+        if supporter_result(v, frame, identity):
+            guard()
+            second = d.shot()
+            if not supporter_result(v, second, identity):
+                return None
+            guard()
+            care.need(cv2.imwrite(str(evidence), second), "招募结果证据保存失败")
+            d.tap(1215, 42, 2)
+            break
+        time.sleep(.5)
+    if not evidence.exists() or not supporter_result(v, cv2.imread(str(evidence)), identity):
+        return None
+    # Reloaded post-battle recruitment can return through the previous victory page.
+    # Bind it to the original victory and never count that callback a second time.
+    victory = prior_victory(ticket)
+    result_path = folder / "promotion-victory.png"
+    for _ in range(4):
+        guard()
+        frame = d.shot()
+        if (victory and not result_path.exists()
+                and network.victory(v, frame, v.texts(frame), victory)):
+            guard()
+            second = d.shot()
+            if not network.victory(v, second, v.texts(second), victory):
+                return None
+            guard()
+            care.need(cv2.imwrite(str(result_path), second), "旧关卡胜利证据保存失败")
+            d.tap(630, 630, 1.5)
+            continue
+        token = recover_recruit(d, v, folder, ticket["date"], ticket["floor"], inputs)
+        if token:
+            if token["live"] not in ("loot", "map", "collected"):
+                return None
+            return dict(token, difficulty=ticket["difficulty"], promoted=identity[0])
+        time.sleep(.6)
+    return None
+
+
+def prior_victory(ticket):
+    parent = ticket.get("run_id", "")
+    if not re.fullmatch(r"[a-f0-9]{32}", parent):
+        return None
+    path = BASE / parent / "events.ndjson"
+    if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+        return None
+    from .rogue_checkpoint import TERMINAL
+    events = [json.loads(line) for line in path.read_text(encoding="utf8").splitlines() if line.strip()]
+    if (len(events) < 3 or any(key(e) in TERMINAL for e in events)
+            or list(map(key, events[-3:])) != ["StageInfo", "RoguelikeCombatEnd", "MissionCompletedFlag"]):
+        return None
+    level = next((e["details"].get("result", {}).get("text") for e in reversed(events)
+                  if key(e) == "NextLevel"), None)
+    if level != ticket["floor"]:
+        return None
+    return network.Context(level, events[-3]["details"]["name"], True, ticket["date"], ticket["difficulty"])
+
+
+def returned_to_start(d, v, events, inputs):
+    # Some failed runs return to the portal without the settlement plugin.
+    # Preserve continuous play only with both the exit path and the real portal.
+    last = next((key(e) for e in reversed(events) if e.get("msg") == 20002
+                 and e.get("first") == [SAMI_BEGIN]), "")
+    if last not in ("ClickToStartPointAfterFailed", "ClickToStartPoint"):
+        return False
+    for _ in range(2):
+        check()
+        d.guard()
+        im = d.shot()
+        if inputs.active.is_set() or not portal(v, im) or nav.blocked_overlay(v.texts(im)):
+            return False
+    return not inputs.active.is_set()
 
 
 def saved_interruption(v, im, ticket):
@@ -274,18 +662,27 @@ def saved_interruption(v, im, ticket):
     reference = BASE / ticket["run_id"] / ("loot_pause.png" if ticket.get("loot") else "recruit_pause.png")
     if ticket.get("live"):
         reference = reference.with_name("interrupted.png")
+    if ticket.get("legacy_limit"):
+        reference = BASE / "legacy" / ticket["run_id"] / "interrupted.png"
     if not reference.is_file():
         return False
     ref = cv2.imread(str(reference))
-    if ref is None or ref.shape != im.shape or cv2.absdiff(im, ref).mean() > 5:
+    if ref is None or not same_interruption(im, ref, ticket.get("live")):
         return False
+    if ticket.get("recruit_retry") or ticket.get("network_retry"):
+        return (ticket.get("live") in ("recruit", "loot", "map", "collected")
+                and reward_scene(v, im, ticket["floor"]) == ticket["live"])
+    if ticket.get("live") == "editor":
+        return formation_editor(v, im)
+    if ticket.get("live") in ("formation", "empty"):
+        return ready_formation(v, im, empty=ticket["live"] == "empty")
     if ticket.get("live"):
         return live_scene(v.texts(im), [ticket["floor"]]) == (ticket["floor"], ticket["live"])
     if ticket.get("loot"):
         texts = v.texts(im)
         return bool(not nav.blocked_overlay(texts)
                     and v.match(im, "Roguelike@DropsFlag", (875, 601, 152, 119), .91)
-                    and any(t["text"].endswith(ticket["floor"]) and t["y"] < 105 for t in texts)
+                    and has_floor_header(texts, ticket["floor"])
                     and any(t["text"] in ("收下", "选择") and 470 < t["y"] < 590 for t in texts)
                     and any("不要了" in t["text"] and "走了" in t["text"] for t in texts))
     if ticket.get("recruit") == "ready":
@@ -330,8 +727,25 @@ class YieldMap(Exception):
     pass
 
 
+class RecruitStall(Exception):
+    pass
+
+
 class UserActive(InterruptedError):
     pass
+
+
+def active_probe(d, v, inputs):
+    """Read-only check while MaaCore owns this run and InputWatch monitors gestures."""
+    def guard():
+        check()
+        if inputs.active.is_set():
+            raise UserActive(inputs.reason + "，已停止银凇")
+        care.assert_gui_idle()
+        care.need(d.serial == care.SERIAL and care.startup.foreground(d) == care.startup.GAME,
+                  "模拟器前台有变化")
+
+    return network.probe(d, v, guard=guard)
 
 
 def return_home(d, v):
@@ -374,20 +788,126 @@ def overlay_rules(ticket):
              prefix+"Stages": {"onErrorNext": []}, prefix+"DropsFlag": {"onErrorNext": []}}
     for name in sorted(nodes):
         rules[prefix+name] = {"preDelay": 1200}
+    # The confirm template remains visible under the server's submission overlay.
+    # Check the native loading-text wait before any further tap.
+    confirm = prefix + "ChooseOperConfirm"
+    # An explicit theme task loses the implicit base template name in MaaCore.
+    # Keep the real ClickSelf action and ROI as well as the shared image.
+    rules[confirm] = {
+        "template": "Roguelike@ChooseOperConfirm.png", "action": "ClickSelf",
+        "roi": [1016, 602, 264, 118], "postDelay": 1200,
+        "next": [confirm + "@NextAfterLoadingText", prefix + "RecruitSkip", prefix + "TraderRandomShopping",
+                 prefix + "StageEncounterGiveUpRecruitConfirm", confirm, prefix + "RecruitWithoutButton"]}
+    # A delayed server response leaves the green node's entry button visible.
+    boons = prefix + "StageBoonsEnter"
+    rules[boons] = dict(config[boons], postDelay=1500,
+                        next=[boons + "@NextAfterLoadingText", *config[boons]["next"]])
     # The opening hand sometimes matches DropsFlag before the map button.
     chain = list(config[prefix+"RecruitWithoutButton"]["next"])
     if prefix+"EnterAfterRecruit" not in chain and prefix+"DropsFlag" in chain:
         chain.insert(chain.index(prefix+"DropsFlag"), prefix+"EnterAfterRecruit")
         rules[prefix+"RecruitWithoutButton"] = {"next": chain}
     if ticket:
-        first = "ChooseOperFlag" if ticket.get("recruit") else "Stages"
+        first = "ChooseOperFlag" if ticket.get("recruit") or ticket.get("live") == "recruit" else "Stages"
         if ticket.get("recruit") == "ready":
             first = "EnterAfterRecruit"
-        if ticket.get("loot"):
+        if ticket.get("loot") or ticket.get("live") == "loot":
             first = "DropsFlag"
+        if ticket.get("live") in ("formation", "empty", "editor"):
+            # Keep the inherited Roguelike@QuickFormation template and skill chain.
+            first = "QuickFormation"
         rules[prefix+"Begin"] = {"next": [prefix+first], "onErrorNext": []}
         rules[prefix+"StartExplore"] = {"action": "Stop", "next": []}
+        if ticket.get("recruit_retry") or ticket.get("network_retry"):
+            for name in ("Abandon", "AbandonConfirm", "ExitThenAbandon"):
+                rules[prefix+name] = {"action": "Stop", "next": [], "onErrorNext": []}
     return nodes, rules, config[prefix+"NextLevel"]["text"]
+
+
+def host_guard():
+    check()
+    if reservation() or loop.shift.busy():
+        raise host.WaitForHost("等待其他任务或模拟器空闲")
+    care.idle()
+
+
+def restore_scene(d, v, folder, ctx, guard, status, cfg, incident=None):
+    def portal_matches(im):
+        return (type(ctx.difficulty) is int
+                and saved_portal(v, im, dict(date=ctx.date, floor=ctx.floor))
+                and level_of(v, im) == ctx.difficulty)
+
+    def observe(im):
+        return network.classify(v, im, ctx, portal_matches,
+                                lambda frame: reward_scene(v, frame, ctx.floor),
+                                lambda frame: floor_intro(v, frame, dict(floor=ctx.floor)))
+
+    def persist(kind, im):
+        guard()
+        if kind == "victory":
+            path = folder / "after-sync.png"
+            care.need(cv2.imwrite(str(path), im), "未能保存同步结果")
+            write_json(folder / "sync_recovery.json", dict(success=True, stage=ctx.stage,
+                       at=now(), evidence=str(path.relative_to(BASE))))
+            return
+        frame = d.shot()
+        care.need(same_interruption(im, frame, kind) and observe(frame) == kind,
+                  "重连后原局画面变化，保留现场")
+        care.need(cv2.imwrite(str(folder / "interrupted.png"), frame), "无法保存网络续接画面")
+        return dict(run_id=folder.name, date=ctx.date, floor=ctx.floor, live=kind,
+                    network_retry=True, difficulty=ctx.difficulty, after=time.time()+5)
+
+    def restore_adb():
+        status("adb")
+        network.reconnect(d, cfg["mumu"], care.SERIAL, guard)
+
+    if incident == "adb":
+        restore_adb()
+    elif incident:
+        status(incident)
+    return network.recover(d, guard, observe,
+                             lambda im: reenter(d, v, im, before_input=guard), persist, status,
+                             reconnect_once=None if incident == "adb" else restore_adb)
+
+
+def restore_worker():
+    """Recovery gets both locks but never constructs a native task or starts a run."""
+    prior = supervisor.owned(BASE, "Sami", ACCEPTED_NS, RESTORE)
+    care.need(prior is not None, "原工作进程、结算记录或续接状态已变化")
+    folder = BASE / prior["run_id"]
+    ident = make_identity("roguelike", "Sami", run_id=prior["run_id"])
+    write_claim(DATA, ident)
+    try:
+        with InputWatch() as inputs:
+            def guard():
+                host_guard()
+                care.need(not inputs.active.is_set(), "用户接管，停止恢复")
+                care.need(supervisor.owned(BASE, "Sami", ACCEPTED_NS, RESTORE) == prior,
+                          "原局已变化，停止恢复")
+
+            def status(kind, count=0):
+                print(now(), "复核原局", kind, count, flush=True)
+
+            d, _ = host.connect(guard)
+            care.need(prior.get("checkpoint"), "已核实原设备，缺少可信楼层记录，保留现场")
+            ctx = network.Context(**prior["checkpoint"])
+            care.need(ctx.floor in overlay_rules({})[2] and type(ctx.difficulty) is int
+                      and 0 <= ctx.difficulty <= MAX_DIFFICULTY
+                      and re.fullmatch(r"[0-9]{4}/[0-9]{2}/[0-9]{2}", ctx.date),
+                      "原局记录不完整，保留现场")
+            resume = restore_scene(d, nav.reader(), folder, ctx, guard, status, settings())
+            guard()
+            write_json(BASE / "resume.json", resume)
+            write_json(BASE / "state.json", dict(prior, state="blocked", updated=now(),
+                       message=f"网络已恢复，已复核{ctx.floor} · 等待续接原局"))
+            return 0
+    except BaseException as exc:
+        if supervisor.owned(BASE, "Sami", ACCEPTED_NS, RESTORE) == prior:
+            state = "waiting" if host.transient(exc) else "blocked"
+            write_json(BASE / "state.json", dict(prior, state=state, updated=now(), message=str(exc)))
+        raise
+    finally:
+        clear_claim(DATA, ident["run_id"])
 
 
 def run(*, from_home=False, adaptive=False):
@@ -395,7 +915,21 @@ def run(*, from_home=False, adaptive=False):
     cfg = settings()
     care.need(not task_running(DATA) and cfg["device"] == care.SERIAL and
               cfg["mumu"]["index"] == 0 and cfg["mumu"]["name"] == "明日方舟", "设备或任务变化")
-    d = care.LocalDevice()
+    if ATTEMPT:
+        if reservation() and not (from_home or RESTORE or (BASE / "yielded").exists()):
+            # A verified idle entrance can still yield to home. Never wake a
+            # closed app during another task's appointment.
+            d, launched = care.LocalDevice(), False
+            d.guard()
+            v = nav.reader()
+            if not (BASE / "resume.json").exists() and portal(v, d.shot()) and portal(v, d.shot()):
+                check()
+                return_home(d, v)
+                return 0
+            raise host.WaitForHost("等待其他任务")
+        d, launched = host.connect(host_guard)
+    else:
+        d, launched = care.LocalDevice(), False
     d.guard()
     v = nav.reader()
     ticket = read_json(BASE / "resume.json", {})
@@ -403,9 +937,18 @@ def run(*, from_home=False, adaptive=False):
         prior = read_json(BASE / "state.json", {})
         care.need(prior.get("state") == "blocked" and prior.get("run_id") == ticket["run_id"],
                   "探索记录已变化")
-    im = d.shot()
+    im = host.wake_cached(d, v, host_guard, launched=launched) if ATTEMPT else d.shot()
+    legacy = None
+    if not ticket:
+        prior = read_json(BASE / "state.json", {})
+        if prior.get("state") == "done" and prior.get("message") == "本轮结束，复核入口":
+            from . import sami_legacy
+            legacy = sami_legacy.candidate(BASE, prior, overlay_rules({})[2], recruit_floor,
+                                           sami_native.resolve_native()[0])
     interrupted = ticket.get("recruit") or ticket.get("loot") or ticket.get("live")
     def entrance(frame):
+        if legacy and limit_portal(v, frame, legacy):
+            return True
         if interrupted:
             return saved_interruption(v, frame, ticket)
         if ticket.get("intro"):
@@ -413,7 +956,7 @@ def run(*, from_home=False, adaptive=False):
         return saved_portal(v, frame, ticket) if ticket else portal(v, frame)
     if not entrance(im):
         care.need(not interrupted, "中断页面已变化，保留现场")
-        care.need(from_home or ticket or (BASE / "yielded").exists(), "未确认银凇入口，保留现场")
+        care.need(from_home or launched or ticket or (BASE / "yielded").exists(), "未确认银凇入口，保留现场")
         check()
         d.guard()
         reenter(d, v, im)
@@ -426,6 +969,10 @@ def run(*, from_home=False, adaptive=False):
             time.sleep(.4)
         else:
             raise RuntimeError("未核实银凇止境入口，保留现场")
+    if legacy and limit_portal(v, im, legacy):
+        recover_legacy_portal(d, v, legacy, prior)
+        return 0
+    legacy = None
     (BASE / "yielded").unlink(missing_ok=True)
     if reservation():
         care.need(not interrupted, "已有任务预约，保留中断现场")
@@ -440,13 +987,18 @@ def run(*, from_home=False, adaptive=False):
     if not ticket:
         care.need(type(target) is int and 0 <= target <= MAX_DIFFICULTY, "难度状态无效")
     ident = make_identity("roguelike", "Sami")
+    if ATTEMPT:
+        ident.update(session_ns=ACCEPTED_NS, attempt=ATTEMPT)
+    date = ticket.get("date", ident["started"][:10].replace("-", "/"))
     folder = BASE / ident["run_id"]
     folder.mkdir()
     params = run_params(ticket, target)
     write_json(folder / "params.json", params)
     last = progress = time.monotonic()
     starts = int(bool(ticket))
+    confirms = boons_entries = 0
     settlement = None
+    phase = "partial"
     watch, fighting = None, False
     message = f"银凇止境 · 挑战自然 {target}" if not ticket else "续接原局"
 
@@ -454,25 +1006,90 @@ def run(*, from_home=False, adaptive=False):
         write_json(BASE / "state.json", dict(**ident, state=state, updated=now(), message=message))
         print(now(), message, flush=True)
 
+    delivered = 0
+
+    def recover_network(incident):
+        nonlocal message
+        def ownership():
+            check()
+            care.need(not inputs.active.is_set(), "用户操作中，停止网络恢复")
+            care.need(d.serial == care.SERIAL, "模拟器串号已改变，取消重连")
+            care.need(not (BASE / "resume.json").exists(), "已有续接记录，取消重连")
+            if reservation():
+                raise host.WaitForHost("等待其他任务")
+
+        message = "网络恢复 · 等待内核停止并核对回调"
+        update("running")
+        before = time.monotonic()
+        events = network.stopped_events(core, delivered, ownership)
+        print(now(), f"内核停止已确认，等待 {time.monotonic()-before:.2f} 秒，"
+              f"补收 {len(events)-delivered} 条回调", flush=True)
+        for event in events[delivered:]:
+            hook(event)
+        if settlement is not None:
+            return
+        date = ticket.get("date", ident["started"][:10].replace("-", "/"))
+        ctx = network.context(events, ticket, floors, date, ticket.get("difficulty", target))
+        if ATTEMPT:
+            ident["checkpoint"] = vars(ctx) if ctx else None
+            if not ctx and incident == "adb":
+                raise host.WaitForHost("原设备离线，待核实原局")
+        care.need(ctx is not None, "网络中断，原局证据不足或重连后未推进，保留现场")
+
+        def guard():
+            ownership()
+            care.idle()
+            care.need(not core.asst.running(), "内核重新运行，取消重连")
+            care.need(core.events == events, "交接后又收到内核回调，取消重连")
+            care.need(not (folder / "terminal.json").exists(), "原局已结束，取消重连")
+
+        def status(kind, count=0):
+            nonlocal message
+            label = {"adb": "核实原模拟器连接", "sync": "同步游戏数据", "offline": "等待网络重连",
+                     "boons": "复核得偿所愿入口",
+                     "saved": "继续原局存档", "intro": "核实原楼层", "home": "返回银凇入口",
+                     "victory": "核实单关胜利", "login": "唤醒已登录游戏"}[kind]
+            message = f"网络恢复 · {label}" + (f"（第 {count} 次）" if count else "")
+            update("running")
+
+        resume = restore_scene(d, v, folder, ctx, guard, status, cfg, incident)
+        guard()
+        write_json(BASE / "resume.json", resume)
+        message = f"网络已恢复，已复核{ctx.floor} · 等待续接原局"
+        update("blocked")
+
     def poll():
         nonlocal last
         check()
-        if loop.shift.busy():
-            raise UserActive("模拟器正在使用，已停止银凇")
+        if inputs.active.is_set():
+            raise UserActive(inputs.reason + "，已停止银凇")
+        if confirms >= CONFIRM_LIMIT and settlement is None:
+            raise RecruitStall()
+        if boons_entries >= BOONS_LIMIT and settlement is None:
+            raise network.NetworkPause("boons")
         if watch and not fighting and watch.repeated(time.monotonic()):
             raise RuntimeError("银凇操作持续重复，停止并保留现场")
         if time.monotonic() - progress > 780:
             raise RuntimeError("探索长时间无进展")
         if time.monotonic() - last > 6:
-            care.need(d.ready() and care.startup.foreground(d) == care.startup.GAME, "游戏前台变化")
+            if starts == 1 and settlement is None:
+                incident = active_probe(d, v, inputs)
+                if incident:
+                    raise network.NetworkPause(incident)
+            else:
+                d.guard()
             last = time.monotonic()
 
     def hook(e):
-        nonlocal starts, progress, message, settlement, fighting
+        nonlocal starts, progress, message, settlement, fighting, confirms, boons_entries, delivered
+        delivered += 1
         if (e.get("msg") == 20001 and e.get("taskchain") == "Roguelike"
                 and e.get("details", {}).get("task") in nodes and reservation()):
             raise YieldMap()
         k = key(e)
+        if e.get("msg") == 20002 and e.get("first") == [SAMI_BEGIN] and k != "NextAfterLoadingText":
+            confirms = confirms + 1 if k == "ChooseOperConfirm" else 0
+            boons_entries = boons_entries + 1 if k == "StageBoonsEnter" else 0
         if watch and not fighting and k and e.get("msg") == 20002:
             watch.action(k, (e.get("details") or {}).get("action"), time.monotonic())
         if k in ("SamiFormationGuard", "SamiSkillGuard"):
@@ -483,17 +1100,22 @@ def run(*, from_home=False, adaptive=False):
             result = "已确认" if detail.get("confirmed") else "未确认，已记录"
             print(now(), label, detail.get("name", ""), result, flush=True)
             return
+        if ATTEMPT and k in ("Abandon", "AbandonConfirm", "ExitThenAbandon", "GamePass",
+                             "MissionFailedFlag", "MissionFailedFlag2", "RoguelikeSettlement"):
+            ident.update(terminal=True, checkpoint=None)
+            update("running")
         if k in ("Abandon", "AbandonConfirm", "ExitThenAbandon"):
             raise RuntimeError("停止放弃探索")
         if k not in ("StartExplore", "StageInfo", "MissionCompletedFlag", "MissionFailedFlag",
-                     "RoguelikeSettlement", "RoguelikeCombatEnd", "NextLevel"):
+                     "RoguelikeSettlement", "RoguelikeCombatEnd", "NextLevel",
+                     "GetDropCompleted", "StageEnterBattleAgain"):
             return
         if k == "StartExplore":
             starts += 1
             care.need(starts == 1, "重复开局")
         if k == "RoguelikeSettlement":
-            settlement = e.get("details") if isinstance(e.get("details"), dict) else None
-            record_settlement(e, ident["run_id"])
+            care.need(settlement is None and isinstance(e.get("details"), dict), "结算重复或缺失")
+            settlement = e["details"]
         if k != "NextLevel":
             progress = time.monotonic()
             fighting = k == "StageInfo"
@@ -502,15 +1124,28 @@ def run(*, from_home=False, adaptive=False):
         message = k + " " + str(e.get("details", {}).get("name", ""))
         with (folder / "events.ndjson").open("a", encoding="utf8") as stream:
             print(json.dumps(e, ensure_ascii=False), file=stream)
+        if ATTEMPT:
+            ident["event_bytes"] = (folder / "events.ndjson").stat().st_size
+            ctx = network.context(core.events.copy(), ticket, floors, date,
+                                  ticket.get("difficulty", target))
+            ident["checkpoint"] = vars(ctx) if ctx else None
         update("running")
 
+    from . import tactics_native
+    parent = BASE / ticket["run_id"] if ticket else None
+    trial = tactics_native.select("Sami", folder, parent)
+    save_report = tactics_native.bind_report() if trial else None
+    baseline, reason = sami_native.resolve_native()
+    native = trial or baseline
+    if trial:
+        reason = tactics_native.version_for(trial)
     prepared = None
     if adaptive or (ticket and re.fullmatch("[a-f0-9]{32}", ticket["run_id"])
                     and (BASE / ticket["run_id"] / "rogue_plan.json").is_file()):
         from . import rogue_policy
-        native, reason = sami_native.resolve_native()
+        reference = rogue_policy.file_version((baseline or MAA) / "MaaCore.dll") if trial and not ticket else None
         prepared = rogue_policy.prepare(folder, MAA, params, rogue_policy.file_version(
-            (native or MAA) / "MaaCore.dll"), ticket)
+            (native or MAA) / "MaaCore.dll"), ticket, reference_engine=reference)
         if prepared:
             from .rogue_watch import ProgressWatch
             watch = ProgressWatch()
@@ -521,17 +1156,25 @@ def run(*, from_home=False, adaptive=False):
         workflow.begin(ident["run_id"], "Sami")
         nodes, rules, floors = overlay_rules(ticket)
         write_json(folder / "overlay/resource/tasks/sami_resume.json", rules)
-        if not prepared:
-            native, reason = sami_native.resolve_native()
         write_json(folder / "engine.json", {"path": str(native or MAA), "reason": reason})
         print(now(), "银凇内核", native or MAA, reason, flush=True)
         core = Core(d, user_dir=folder / "maa", overlay=folder / "overlay", native_home=native)
+        if ATTEMPT:
+            core.rogue_terminal = folder / "terminal.json"
         d.guard()
         care.need(entrance(d.shot(folder / "entry.png")), "开局入口已变化")
         if interrupted:
             check()
             d.guard()
             care.need(saved_interruption(v, d.shot(), ticket), "中断现场已变化")
+            if ticket.get("live") == "editor":
+                check()
+                d.tap(49, 35, 1.5)
+                for _ in range(2):
+                    d.guard()
+                    frame = d.shot()
+                    care.need(ready_formation(v, frame) or ready_formation(v, frame, empty=True),
+                              "退出干员选择后未确认快捷编队")
             if ticket.get("live") == "collected":
                 check()
                 d.tap(640, 529, 2)
@@ -556,12 +1199,90 @@ def run(*, from_home=False, adaptive=False):
             message = "续接原局 · " + ticket["floor"]
         update("running")
         try:
-            core.run("Roguelike", params, 5400, hook, poll)
-        except UserActive:
+            d.guard()
+            with InputWatch() as inputs:
+                incident = None
+                try:
+                    core.run("Roguelike", params, 5400, hook, poll)
+                except network.NetworkPause as pause:
+                    incident = str(pause)
+                except CoreTaskError:
+                    if starts != 1 or settlement is not None or inputs.active.is_set():
+                        raise
+                    core.close()
+                    incident = network.probe(d, v)
+                    if not incident:
+                        raise
+                except RecruitStall:
+                    # Core.run stops and drains callbacks before propagating.
+                    print(now(), "连续确认招募，停止内核并复核原局", flush=True)
+                care.need(starts == 1, "未确认开局")
+                if settlement is None:
+                    core.close()
+                if settlement is None and not incident:
+                    time.sleep(.6)
+                    check()
+                    care.need(not inputs.active.is_set(), "用户操作中，保留现场")
+                    # A task-chain completion (10002) can mean that a click
+                    # limit was exhausted. Never treat it as a run result.
+                    late = [e for e in core.events if key(e) == "RoguelikeSettlement"]
+                    for event in late:
+                        hook(event)
+                if settlement is None:
+                    events = core.events.copy()
+                    floor = recruit_floor(events, ticket, floors)
+                    if not floor and not incident and ticket.get("recruit_retry") and "difficulty" in ticket:
+                        resume = finish_delayed_recruit(d, v, folder, ticket, inputs, events)
+                        if resume:
+                            care.need(events == core.events and not inputs.active.is_set(), "回调或用户输入变化")
+                            write_json(BASE / "resume.json", resume)
+                            message = f'已确认{resume["promoted"]}招募结果，等待续接原局'
+                            update("blocked")
+                            return 0
+                    if not floor and not incident:
+                        incident = network.probe(d, v)
+                    if incident:
+                        recover_network(incident)
+                        if settlement is None:
+                            return 0
+                    elif floor:
+                        date = ticket.get("date", ident["started"][:10].replace("-", "/"))
+                        resume = recover_recruit(d, v, folder, date, floor, inputs)
+                        care.need(resume and not inputs.active.is_set() and events == core.events,
+                                  "招募停滞，未确认稳定的原局页面，保留现场")
+                        difficulty = ticket.get("difficulty") if ticket else target
+                        if type(difficulty) is int and 0 <= difficulty <= MAX_DIFFICULTY:
+                            resume["difficulty"] = difficulty
+                        write_json(BASE / "resume.json", resume)
+                        label = {"recruit": "重新选人", "loot": "领取战利品",
+                                 "map": "继续地图", "collected": "退出已领取页面"}[resume["live"]]
+                        message = f"招募停滞，已复核{floor} · 等待续接原局（{label}）"
+                    else:
+                        care.need(returned_to_start(d, v, events, inputs) and events == core.events,
+                                  "未取得整局结算，无法确认可续接的原局，保留现场")
+                        message = "无整局结算，已复核银凇入口，战绩和难度不变"
+                    if settlement is None:
+                        update("blocked" if floor else "unverified")
+                        return 0
+        except CoreTaskError as error:
+            if starts != 1 or settlement is not None or inputs.active.is_set():
+                raise
+            core.close()
+            date = ticket.get("date", ident["started"][:10].replace("-", "/"))
+            resume = recover_map(d, v, folder, date, floors, error, ticket)
+            if not resume:
+                raise
+            write_json(BASE / "resume.json", resume)
+            message = "切层识别失败，已复核原局地图 · " + resume["floor"]
+            update("blocked")
+            return 0
+        except UserActive as exc:
             core.close()
             check()
+            print(now(), str(exc), flush=True)
             date = ticket.get("date", ident["started"][:10].replace("-", "/"))
-            resume = live_ticket(d, v, folder, date, floors) if starts == 1 and not settlement else None
+            formation = formation_floor(core.events, ticket.get("floor"))
+            resume = live_ticket(d, v, folder, date, floors, formation) if starts == 1 and not settlement else None
             if not resume:
                 raise
             write_json(BASE / "resume.json", resume)
@@ -575,38 +1296,66 @@ def run(*, from_home=False, adaptive=False):
             message = "已保存银凇探索，等待定时任务"
             update("blocked")
             return 0
-        care.need(starts == 1, "未确认开局")
+        start_ids = [e.get("taskid") for e in core.events if e.get("msg") == 10001
+                     and e.get("taskchain") == "Roguelike"]
+        results = [e for e in core.events if key(e) == "RoguelikeSettlement"]
+        care.need(len(start_ids) == len(results) == 1 and type(start_ids[0]) is int
+                  and results[0].get("taskid") == start_ids[0]
+                  and record_settlement(results[0], ident["run_id"]), "整局结算无效，保留现场")
         message = settlement_message(ticket, target, settlement)
         update("done")
+        phase = "finished"
     except BaseException as exc:
         message = str(exc)
-        update("blocked")
+        if ATTEMPT and core and not settlement:
+            ctx = network.context(core.events.copy(), ticket, floors, date,
+                                  ticket.get("difficulty", target))
+            ident["checkpoint"] = vars(ctx) if ctx else None
+        update("waiting" if ATTEMPT and host.transient(exc) else "blocked")
         raise
     finally:
         try:
             if core:
                 core.close()
+                if save_report:
+                    save_report(folder, "Sami")
             if prepared and core:
                 try:
                     rogue_policy.record(folder, prepared)
                 except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
                     print(now(), "本段部署证据不完整，跳过学习", exc, flush=True)
-            workflow.end("finished" if not sys.exc_info()[0] else "error", message)
+            workflow.end(phase if not sys.exc_info()[0] else "error", message)
         finally:
             clear_claim(DATA, ident["run_id"])
     return 0
 
 
 def worker(from_home, *, adaptive=False):
-    # Wait without holding either game lock once the previous run yielded.
-    while reservation() and (from_home or (BASE / "yielded").exists()):
+    # A late care run can outlast its reservation. It owns the task lock
+    # without publishing a worker claim, so task_running alone misses it.
+    lock = TaskLock(task_lock_path(DATA))
+    while True:
         check()
-        time.sleep(15)
-    while task_running(DATA) or loop.shift.busy():
-        check()
+        if reservation() and (from_home or (BASE / "yielded").exists()):
+            time.sleep(15)
+            continue
+        if task_running(DATA) or loop.shift.busy():
+            time.sleep(10)
+            continue
+        if lock.acquire():
+            break
+        slot = care.slot(dt.datetime.fromisoformat(now()))
+        if read_json(care.ROOT / slot / "result.json", {}).get("state") != "running":
+            raise TaskBusy("已有后台任务正在运行")
         time.sleep(10)
-    with TaskLock(task_lock_path(DATA)), DeviceLock():
-        return run(from_home=from_home, adaptive=True) if adaptive else run(from_home=from_home)
+    try:
+        check()
+        with DeviceLock():
+            if RESTORE:
+                return restore_worker()
+            return run(from_home=from_home, adaptive=True) if adaptive else run(from_home=from_home)
+    finally:
+        lock.release()
 
 
 def main(argv=None):
@@ -620,6 +1369,9 @@ def main(argv=None):
     if args.preview:
         from . import rogue_policy
         target = difficulty_state()["target"]
+        from . import tactics_native
+        if trial := tactics_native.select("Sami", None, preview=True):
+            print(tactics_native.preview_message(trial))
         native, _ = sami_native.resolve_native()
         return rogue_policy.preview_sami(BASE, MAA, run_params({}, target), native or MAA)
     accepted = args.worker_ns if args.worker_ns is not None else time.time_ns()
@@ -631,17 +1383,26 @@ def main(argv=None):
             return worker(args.from_home, adaptive=True) if args.adaptive else worker(args.from_home)
         except InterruptedError as exc:
             print(now(), str(exc), flush=True)
-            return 10
+            return supervisor.STOPPED
+        except Exception as exc:
+            if host.transient(exc) or isinstance(exc, TaskBusy):
+                print(now(), str(exc), flush=True)
+                return host.RETRY
+            traceback.print_exc()
+            return supervisor.BLOCKED
     with TaskLock(BASE / "loop.lock"):
+        parent = supervisor.Supervisor(BASE, "Sami", accepted, check)
         allow_home = args.from_home
         while True:
             check()
             ticket = read_json(BASE / "resume.json", {})
-            if ticket and (time.time() < ticket["after"] or reservation()):
-                time.sleep(15)
+            due = reservation()
+            if ((ticket and time.time() < ticket["after"]) or
+                    (due and (ticket or parent.restore or allow_home or (BASE / "yielded").exists()))):
+                parent.wait("等待其他任务" if due else "等待续接", 15)
                 continue
             if task_running(DATA) or loop.shift.busy():
-                time.sleep(10)
+                parent.wait("等待其他任务", 10)
                 continue
             care.need(shutil.disk_usage(BASE).free > 2 * 1024**3, "磁盘不足")
             command = [sys.executable, "-X", "utf8", "-u", "-m", "autostory.sami_loop", str(accepted)]
@@ -649,11 +1410,15 @@ def main(argv=None):
                 command.append("--adaptive")
             if allow_home:
                 command.append("--from-home")
-            rc = subprocess.call(command, cwd=ROOT)
+            notice = parent.announce("核实原局", reason="复核原实例、楼层及存档") if parent.restore else nullcontext()
+            with notice:
+                rc = subprocess.call(command, cwd=ROOT, env=parent.environment())
+            if parent.retry(rc):
+                continue
             allow_home = False
             if rc:
-                return 0 if rc == 10 else rc
-            time.sleep(5)
+                return 0 if rc == supervisor.STOPPED else rc
+            host.delay(5, check)
 
 
 if __name__ == "__main__":

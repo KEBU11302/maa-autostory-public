@@ -181,3 +181,21 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn('优先复查', review_page.render(self.base))
         self.record(*([STAGE, END, WIN] * 2), run='b')
         self.assertIn('优先复查 甲', review_page.render(self.base))
+
+    def test_same_opening_level_and_unique_stage_only(self):
+        theme = 'mizuki'
+        def add(run, level, name, repeats=1):
+            end = callback('RoguelikeSettlement', difficulty=level, game_pass=False)
+            folder = self.record(task('StartExplore'), *([STAGE, END, LOSS]*repeats), end,
+                                 run=run, theme=theme)
+            save(folder/'params.json', dict(theme='Mizuki', core_char_list=[dict(name=name)]))
+        for run in 'abc':
+            add(run, 5, '主力')
+        add('d', 6, '主力')
+        add('e', 5, '其他')
+        add('f', 5, '主力', 2)
+        self.assertEqual(self.review(theme)['focus'], [])
+        add('1', 5, '主力')
+        row, = self.review(theme)['focus']
+        self.assertEqual((row['name'], row['opener'], row['difficulty'], row['losses']),
+                         ('甲', '主力', 5, 4))

@@ -184,7 +184,7 @@ def paused_floor(folder, result, serial):
         if previous.get("time") == event.get("time") or (not previous and not shop):
             return None
     if failed:
-        lost_focus = state.get("message") == "设备或游戏不在前台"
+        lost_focus = state.get("message") in ("设备或游戏不在前台", "等待网络恢复", "工作进程异常退出")
         if state.get("message") == MAP_STALL:
             proof = read_json(folder / "idle_map.json", {})
             if (result.get("mode") != "focused" or loop.get("mode") != "focused"

@@ -47,6 +47,16 @@ def _unique(texts,label,bounds):
     return rows[0] if len(rows)==1 else None
 
 
+def resource_header(texts):
+    clear=_unique(texts,'清除缓存',(15,10,160,75))
+    network=_unique(texts,'网络检测',(165,10,330,75))
+    versions=[row for row in texts if str(row.get('text','')).upper().startswith('VER')
+              and isinstance(row.get('score'),(int,float)) and .8<=row['score']<=1
+              and isinstance(row.get('x'),(int,float)) and 15<row['x']<300
+              and isinstance(row.get('y'),(int,float)) and 60<row['y']<100]
+    return bool(clear and network and len(versions)==1)
+
+
 def start_button(image,texts,vision):
     """Caller must first classify the exact foreground as login_start.
 
@@ -57,13 +67,7 @@ def start_button(image,texts,vision):
     wake=_unique(texts,'开始唤醒',(520,440,760,550))
     brand=_unique(texts,'ARKNIGHTS',(430,320,850,460))
     if wake and brand:return {key:wake[key] for key in ('text','score','x','y')}
-    clear=_unique(texts,'清除缓存',(15,10,160,75))
-    network=_unique(texts,'网络检测',(165,10,330,75))
-    versions=[row for row in texts if str(row.get('text','')).upper().startswith('VER')
-              and isinstance(row.get('score'),(int,float)) and .8<=row['score']<=1
-              and isinstance(row.get('x'),(int,float)) and 15<row['x']<300
-              and isinstance(row.get('y'),(int,float)) and 60<row['y']<100]
-    if not (clear and network and len(versions)==1):return None
+    if not resource_header(texts):return None
     match=vision.match(image,'GameStart',roi=(550,600,200,120),threshold=.94)
     if match and match.get('score',0)>=.94 and 575<match.get('x',0)<705 and 640<match.get('y',0)<710:
         return dict(text='资源页开始',**match)

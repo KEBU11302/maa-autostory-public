@@ -7,6 +7,156 @@ import unittest
 from unittest.mock import Mock, patch
 
 from autostory import sami_loop as s, sami_native as n
+from autostory.sami_input import Gesture, InputWatch
+
+
+class ActiveProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.d = Mock(serial=s.care.SERIAL)
+        self.d.guard = lambda: s.care.LocalDevice.guard(self.d)
+        self.d.ready.return_value = True
+        self.inputs = Mock(reason="游戏画面内拖动")
+        self.inputs.active.is_set.return_value = False
+        self.v = Mock()
+
+    def test_foreground_activity_alone_does_not_interrupt_running_probe(self):
+        with patch.object(s, "check"), patch.object(s.care, "check_stop"), \
+                patch.object(s.care, "ROOT") as root, patch.object(s.care.shift, "busy", return_value=True), \
+                patch.object(s.care, "assert_gui_idle") as gui, \
+                patch.object(s.care.startup, "foreground", return_value=s.care.startup.GAME), \
+                patch.object(s.network, "dialog", return_value="sync") as dialog:
+            root.__truediv__.return_value.exists.return_value = False
+            self.assertEqual(s.active_probe(self.d, self.v, self.inputs), "sync")
+            gui.assert_called_once()
+            dialog.assert_called_once_with(self.v, self.d.shot.return_value)
+            with self.assertRaisesRegex(RuntimeError, "模拟器正在使用"):
+                s.network.probe(self.d, self.v)
+            self.d.shot.assert_called_once()
+
+    def test_gesture_or_stop_prevents_capture(self):
+        with patch.object(s, "check") as check:
+            self.inputs.active.is_set.return_value = True
+            with self.assertRaisesRegex(s.UserActive, "拖动"):
+                s.active_probe(self.d, self.v, self.inputs)
+            self.inputs.active.is_set.return_value = False
+            check.side_effect = InterruptedError("STOP")
+            with self.assertRaisesRegex(InterruptedError, "STOP"):
+                s.active_probe(self.d, self.v, self.inputs)
+        self.d.shot.assert_not_called()
+
+    def test_foreground_change_or_gui_control_prevents_capture(self):
+        with patch.object(s, "check"), patch.object(s.care, "assert_gui_idle") as gui, \
+                patch.object(s.care.startup, "foreground", return_value="other"):
+            with self.assertRaisesRegex(RuntimeError, "前台有变化"):
+                s.active_probe(self.d, self.v, self.inputs)
+            gui.side_effect = RuntimeError("GUI busy")
+            with self.assertRaisesRegex(RuntimeError, "GUI busy"):
+                s.active_probe(self.d, self.v, self.inputs)
+        self.d.shot.assert_not_called()
+
+
+class MonitorTests(unittest.TestCase):
+    def test_interrupted_fight_does_not_keep_live_kills_or_invent_a_result(self):
+        from autostory import sami_monitor as monitor
+        run = "a" * 32
+        with tempfile.TemporaryDirectory() as tmp, patch.object(monitor, "BASE", Path(tmp)), \
+                patch.object(monitor, "identity_alive") as alive:
+            folder = Path(tmp) / run
+            log = folder / "maa/debug/asst.log"
+            log.parent.mkdir(parents=True)
+            log.write_text("[2026-12-27 18:41:00.123] Kills: 1 / 31", encoding="utf8")
+            (folder / "events.ndjson").write_text(json.dumps(dict(
+                time="2026-12-27T18:40:45+08:00", what="StageInfo", details=dict(name="度假村冤魂"))),
+                encoding="utf8")
+            for state, live, expected in [("running", True, "作战中"), ("blocked", True, "待核实"),
+                                           ("running", False, "待核实")]:
+                alive.return_value = live
+                monitor.write_json(Path(tmp) / "state.json",
+                                   dict(run_id=run, state=state, message="StageInfo 度假村冤魂"))
+                data = monitor.snapshot()
+                self.assertEqual(data["fights"][-1][2], expected)
+                self.assertEqual(data["kills"], "1 / 31" if expected == "作战中" else "")
+                if expected == "待核实":
+                    page = monitor.page(dict(data, watching=False, health="已停止"))
+                    self.assertNotIn("作战中", page)
+                    self.assertIn("0 胜　0 负", page)
+
+
+class InputTests(unittest.TestCase):
+    def test_waiting_for_cost_is_not_a_deployment(self):
+        from autostory.sami_monitor import deployment_note
+        stage = '"what":"StageInfo"\n'
+        drag = "BattleHelper::deploy_oper | enter\n" + "Swipe with scaled coordinates\n"*2
+        log = stage + drag + "best deploy is 芬 with rank 2\n"
+        log += "best deploy is 维什戴尔 with rank 5 but now waiting for cost.\n"*20
+        self.assertEqual(deployment_note(log), "已发送部署拖动　芬　等待费用　维什戴尔")
+        log += drag + "best deploy is 维什戴尔 with rank 5\n"
+        self.assertEqual(deployment_note(log), "已发送部署拖动　芬、维什戴尔")
+        self.assertNotIn("维什戴尔", deployment_note(log + stage))
+
+    down = (10, (140, 230), True)
+    up = (10, (140, 230), False)
+
+    def test_only_left_button_in_foreground_game_image_counts(self):
+        from autostory import sami_input as si
+        user = Mock()
+        user.GetForegroundWindow.return_value = 10
+        user.IsIconic.return_value = False
+        user.GetWindowTextW.side_effect = lambda h, b, n: setattr(b, "value", "明日方舟")
+        user.GetAsyncKeyState.return_value = 0x8000
+        rect = si.wt.RECT(100, 150, 1380, 870)
+        with patch.object(si.ctypes, "windll", create=True) as api, \
+                patch.object(si, "game_rect", return_value=rect):
+            api.user32 = user
+            for x, y in [(140, 120), (1381, 200), (99, 232), (101, 870), (140, 230)]:
+                def cursor(ptr):
+                    ptr._obj.x, ptr._obj.y = x, y
+                    return 1
+                user.GetCursorPos.side_effect = cursor
+                self.assertEqual(si.observe(), self.down if (x, y) == (140, 230) else None)
+            user.GetAsyncKeyState.assert_called_once_with(1)
+            user.IsIconic.return_value = True
+            self.assertIsNone(si.observe())
+            user.IsIconic.return_value = False
+            user.GetForegroundWindow.side_effect = [10, 20]
+            self.assertIsNone(si.observe())
+
+    def test_focus_hover_click_and_jitter_are_not_takeover(self):
+        gesture = Gesture()
+        self.assertIsNone(gesture.feed(None, 0))
+        for i in range(100):
+            self.assertIsNone(gesture.feed((10, (i, 230), False), i*.025))
+        for i in range(24):
+            self.assertIsNone(gesture.feed((10, (140+i, 230), True), 3+i*.025))
+        self.assertIsNone(gesture.feed(self.up, 3.61))
+        self.assertIsNone(gesture.feed(self.down, 4.21))
+
+    def test_double_requires_release_and_same_game(self):
+        for boundary, triggered in [(self.up, True), (None, False), ((20,(1,2),False), False)]:
+            gesture = Gesture()
+            gesture.feed(self.down, 0)
+            gesture.feed(self.up, .1)
+            gesture.feed(boundary, .2)
+            self.assertEqual(bool(gesture.feed(self.down, .4)), triggered)
+
+    def test_hold_or_intentional_drag(self):
+        for at, distance, expected in [(.69,0,False), (.7,0,True), (.05,80,False),
+                                       (.1,23,False), (.1,24,True)]:
+            gesture = Gesture()
+            gesture.feed(self.down, 0)
+            self.assertEqual(bool(gesture.feed((10,(140+distance,230),True), at)), expected)
+
+    def test_click_latches_but_transient_failure_recovers(self):
+        sequence = [OSError(), self.down, self.up, self.down]
+        with patch("autostory.sami_input.observe", side_effect=sequence):
+            with InputWatch() as watch:
+                self.assertTrue(watch.active.wait(1))
+                self.assertIn("连续点击", watch.reason)
+            self.assertFalse(watch.thread.is_alive())
+        with patch("autostory.sami_input.observe", side_effect=OSError()):
+            with InputWatch() as watch:
+                self.assertTrue(watch.active.wait(1))
+                self.assertIn("连续异常", watch.reason)
 
 
 class NativeTests(unittest.TestCase):
@@ -80,6 +230,95 @@ class NativeTests(unittest.TestCase):
 
 class NavigationTests(unittest.TestCase):
     @staticmethod
+    def transition_error(*previous, before="Sami@Roguelike@NextLevel", task_id=1):
+        def event(msg, **fields):
+            return dict(msg=msg, taskchain="Roguelike", taskid=task_id, **fields)
+        return s.CoreTaskError("Roguelike", 1, [
+            *(event(20002, details=dict(task=name)) for name in previous),
+            event(20002, details=dict(task="NextLevel", result=dict(text="昧明冻土"))),
+            event(20000, pre_task=before), event(10000)])
+
+    def test_transition_error_limited_to_one_retry_per_node(self):
+        error = self.transition_error()
+        self.assertEqual(s.stalled_floor(error, {}), "昧明冻土")
+        retry = dict(level_retry=True)
+        self.assertIsNone(s.stalled_floor(error, retry))
+        self.assertIsNone(s.stalled_floor(self.transition_error("Stages"), retry))
+        self.assertEqual(s.stalled_floor(self.transition_error("CloseEvent"), retry), "昧明冻土")
+        self.assertIsNone(s.stalled_floor(self.transition_error(task_id=7), {}))
+        self.assertIsNone(s.stalled_floor(self.transition_error(before="StartAction"), {}))
+        error.events.append(dict(msg=1))
+        self.assertIsNone(s.stalled_floor(error, {}))
+
+    def test_transition_needs_matching_stable_idle_map(self):
+        d, v = Mock(), Mock()
+        args = (d, v, Path("run"), "2026/12/27", ["昧明冻土"], self.transition_error(), {})
+        with patch.object(s, "check"), patch.object(s, "live_ticket") as capture, \
+                patch.object(s, "saved_interruption") as verify:
+            capture.return_value = None
+            self.assertIsNone(s.recover_map(*args))
+            self.assertEqual(capture.call_args.args[-1], ["昧明冻土"])
+            capture.return_value = dict(live="collected")
+            self.assertIsNone(s.recover_map(*args))
+            capture.return_value = dict(live="map", floor="昧明冻土")
+            verify.return_value = False
+            self.assertIsNone(s.recover_map(*args))
+            verify.return_value = True
+            self.assertTrue(s.recover_map(*args)["level_retry"])
+        d.tap.assert_not_called()
+        d.swipe.assert_not_called()
+
+    def test_formation_resume_preserves_native_template_and_skill_chain(self):
+        prefix = "Sami@Roguelike@"
+        for phase in ("formation", "editor", "empty"):
+            _, rules, _ = s.overlay_rules({"live": phase, "floor": "深埋迷境"})
+            self.assertEqual(rules[prefix+"Begin"]["next"], [prefix+"QuickFormation"])
+            self.assertNotIn(prefix+"QuickFormation", rules)
+            self.assertEqual(rules[prefix+"StartExplore"]["action"], "Stop")
+        def event(name):
+            return dict(taskchain="Roguelike", msg=20002, details=dict(task=name))
+        level = event("NextLevel")
+        level["details"]["result"] = dict(text="深埋迷境")
+        events = [level, event("QuickFormation")]
+        self.assertIsNone(s.formation_floor(events[:1], "昧明冻土"))
+        self.assertEqual(s.formation_floor(events, "昧明冻土"), "深埋迷境")
+        for step in ("FormationConfirm", "ReturnToMap", "StageEnterBattleAgain"):
+            events.append(event(step))
+            self.assertEqual(s.formation_floor(events, "昧明冻土"), "深埋迷境")
+        self.assertIsNone(s.formation_floor(events+[event("WaitForStartButtonClicked")], None))
+
+    def test_empty_rebuild_checks_count_and_fixed_bars(self):
+        import numpy as np
+        v = Mock()
+        texts = [dict(text=text, score=.99, x=x, y=y, box=[x-10, y-9, x+10, y+9])
+                 for text, x, y in [("快捷编队", 1007, 40), ("开始行动", 1068, 671),
+                                    ("编队上限", 75, 685)]]
+        v.match.return_value = True
+        im = np.zeros((720, 1280, 3), dtype=np.uint8)
+        for count, ok in [("0/8 ", True), ("0/12", True), ("1/8", False), ("0/0", False)]:
+            v.texts.side_effect = [texts, [dict(text=count, score=.999)]]
+            self.assertEqual(s.ready_formation(v, im, empty=True), ok)
+        pulse = im.copy()
+        pulse[90:605] = 23
+        self.assertTrue(s.same_interruption(im, pulse, "empty"))
+        self.assertFalse(s.same_interruption(im, pulse, "formation"))
+        pulse[:75] = 23
+        self.assertFalse(s.same_interruption(im, pulse, "empty"))
+
+    def test_formation_requires_core_both_templates_and_no_popup(self):
+        v = Mock()
+        texts = [dict(text=text, score=.99, x=x, y=y, box=[x-10, y-9, x+10, y+9])
+                 for text, x, y in [("快捷编队", 1007, 40), ("开始行动", 1068, 671),
+                                    ("编队上限", 75, 685), ("维什戴尔", 294, 218)]]
+        v.match.return_value = True
+        for frame, ok in [(texts, True), (texts[:-1], False), (texts+[dict(text="是否重试")], False)]:
+            v.texts.return_value = frame
+            self.assertEqual(s.ready_formation(v, None), ok)
+        v.texts.return_value = texts
+        v.match.side_effect = [True, False]
+        self.assertFalse(s.ready_formation(v, None))
+
+    @staticmethod
     def frame_text(label="作战"):
         return [dict(text=text, score=.99, x=x, y=y, box=[x-10, y-9, x+10, y+9])
                 for text, x, y in [("目标生命值", 220, 24), ("12味明冻土", 660, 60),
@@ -128,6 +367,24 @@ class NavigationTests(unittest.TestCase):
             chain = rules[prefix+"RecruitWithoutButton"]["next"]
             self.assertLess(chain.index(prefix+"EnterAfterRecruit"), chain.index(prefix+"DropsFlag"))
 
+    def test_loot_accepts_misread_floor_only_in_header(self):
+        import numpy as np
+        im = np.zeros((720, 1280, 3), dtype=np.uint8)
+        ticket = dict(run_id="a"*32, floor="昧明冻土", loot=True)
+        v = Mock()
+        v.match.return_value = True
+        texts = self.frame_text("不要了，走了")
+        texts.append(dict(text="收下", x=158, y=523, score=.99))
+        v.texts.return_value = texts
+        with tempfile.TemporaryDirectory() as tmp, patch.object(s, "BASE", Path(tmp)):
+            folder = s.BASE / ticket["run_id"]
+            folder.mkdir()
+            self.assertTrue(s.cv2.imwrite(str(folder / "loot_pause.png"), im))
+            self.assertTrue(s.saved_interruption(v, im, ticket))
+            self.assertFalse(s.saved_interruption(v, im, dict(ticket, floor="密静林地")))
+            texts[1]["x"] = 400
+            self.assertFalse(s.saved_interruption(v, im, ticket))
+
     def test_loot_recovery_avoids_abandon_and_restart(self):
         prefix = "Sami@Roguelike@"
         _, rules, _ = s.overlay_rules({"loot": True, "floor": "密静林地"})
@@ -163,6 +420,26 @@ class NavigationTests(unittest.TestCase):
 
 
 class ReservationTests(unittest.TestCase):
+    def test_late_care_holds_task_lock_past_reservation(self):
+        with patch.object(s, "TaskLock") as factory, patch.object(s, "DeviceLock") as device, \
+                patch.object(s, "check"), patch.object(s, "reservation", return_value=""), \
+                patch.object(s, "task_running", return_value=False), \
+                patch.object(s.loop.shift, "busy", return_value=False), \
+                patch.object(s, "now", return_value="2026-12-27T08:35:01+08:00"), \
+                patch.object(s, "read_json", return_value={"state": "running"}) as record, \
+                patch.object(s.time, "sleep") as sleep, patch.object(s, "run", return_value=0) as run:
+            lock = factory.return_value
+            lock.acquire.side_effect = [False, True, False]
+            self.assertEqual(s.worker(False), 0)
+            record.assert_called_once_with(s.care.ROOT / "20261227-08" / "result.json", {})
+            sleep.assert_called_once_with(10)
+            lock.release.assert_called_once()
+            record.return_value = {"state": "done"}
+            with self.assertRaises(s.TaskBusy):
+                s.worker(False)
+            device.assert_called_once()
+            run.assert_called_once_with(from_home=False)
+
     def test_manual_entry_scope(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(s, "BASE", Path(tmp)), \
                 patch.object(s, "ACCEPTED_NS", None), patch.object(s, "arm_stop_threshold"), \

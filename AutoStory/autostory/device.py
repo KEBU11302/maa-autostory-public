@@ -11,7 +11,7 @@ from .raw_capture import decode_raw_screencap, RawCaptureError
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 class Device:
-    def __init__(self, *, connect_timeout=20, launch=False):
+    def __init__(self, *, connect_timeout=20, launch=False, launch_guard=None):
         options = settings()
         c = {}
         if not options.get('adb_path') or not options.get('device'):
@@ -31,7 +31,15 @@ class Device:
         preferred = options.get('device') or c.get('Address') or ''
         if 'mumu' in options:
             from .mumu import resolve
-            preferred = resolve(self.adb, options['mumu'], launch=launch)
+            if launch_guard is None:
+                preferred = resolve(self.adb, options['mumu'], launch=launch)
+            else:
+                launch_guard()
+                serial = resolve(self.adb, options['mumu'], launch=launch, timeout=connect_timeout,
+                                 guard=launch_guard, expected_serial=preferred)
+                if serial != preferred:
+                    raise DeviceUnavailableError('MuMu 端口已变化，未切换设备')
+                launch_guard()
         if not isinstance(preferred, str):raise ValueError('模拟器 device 必须是设备序列号或连接地址')
         devices = self.raw('devices',timeout=connect_timeout).decode('utf-8', 'replace')
         online = [l.split()[0] for l in devices.splitlines() if l.endswith('\tdevice')]

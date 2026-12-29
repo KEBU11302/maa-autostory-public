@@ -41,11 +41,14 @@ def _panel(theme, report):
                     f'<span class="track"><i style="width:{100*n/top[0]["losses"]:.2f}%"></i></span>'
                     f'<b>{n} 负</b><small>{row["wins"]} 胜 · {row["pending"]} 待核实</small></li>')
     if top:
-        priority = [row for row in rows if row['losses'] >= 3 and row['loss_pct'] is not None][:2]
+        priority = report['focus'][:2]
         if priority:
-            names = '、'.join(escape(row['name']) for row in priority)
-            count = sum(row['losses'] for row in priority)
-            focus = f'优先复查 {names}，共占 {count}/{losses} 次明确失败。'
+            focus = '优先复查 ' + '、'.join(
+                f'{escape(row["name"])}（{escape(row["opener"])}，难度 {row["difficulty"]}，'
+                f'{row["wins"]} 胜 {row["losses"]} 负）' for row in priority) + '。'
+        elif any(row['losses'] >= 3 and row['loss_pct'] is not None for row in rows):
+            name = next(row['name'] for row in rows if row['losses'] >= 3 and row['loss_pct'] is not None)
+            focus = f'优先复查 {escape(name)} 的原始记录。同首发、同难度样本不足，暂不建议调整作业。'
         else:
             focus = '单关重复失败的证据不足，暂不推荐调整作业。'
         ranking = f'<h3>失败次数最多的关卡</h3><ol>{"".join(bars)}</ol><p>{focus}</p>'
@@ -99,6 +102,8 @@ def render(data):
 <footer>每个主题取最近 {rogue_review.LIMIT} 个任务目录。续接记录按原局合并，单关与整局分开统计。
 单关需有战斗结束及一致的胜负标记。手动接管、冲突和待核实场次不计入败率。
 明确胜负少于 3 场或不超过其余样本时，败率显示为横线。
+分组比较要求同关卡、计划首发和结算难度，每局同图只出现一次，至少 4 场、3 负且败率达到 60%。
+实际选策还需核对资源版本和部署指令。
 首发取自开局配置，实际招募和技能释放需另行核实。</footer>
 </main><script src="/refresh.js"></script></body></html>"""
 

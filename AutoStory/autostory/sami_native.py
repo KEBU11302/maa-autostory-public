@@ -65,10 +65,15 @@ def loaded_paths(asst_class):
 
 
 def verify_loaded(asst_class, instance, home):
+    from . import tactics_native
     paths = loaded_paths(asst_class)
     version = instance.get_version()
-    if version != VERSION or any(Path(paths[name]) != (home / name).resolve(strict=True) for name in PRIVATE):
-        raise RuntimeError(f"银凇内核实际加载路径或版本不符 {version} {paths}")
+    trial = home in tactics_native.engines().values()
+    expected = tactics_native.version_for(home) if trial else VERSION
+    if version != expected or any(Path(paths[name]) != (home / name).resolve(strict=True) for name in PRIVATE):
+        raise RuntimeError(f"肉鸽内核实际加载路径或版本不符 {version} {paths}")
+    if trial:
+        tactics_native.verified(home, MAA)
     return {"version": version, "paths": paths, "sha256": digest(home / "MaaCore.dll")}
 
 

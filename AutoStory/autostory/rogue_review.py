@@ -6,10 +6,12 @@ import json
 from pathlib import Path
 import re
 
-from .rogue_evidence import key, summarize
+from .rogue_evidence import key, summarize, trial_ready
 
 LIMIT = 120
-THEMES = {'sami': '银凇止境', 'blackflow': '黑流树海'}
+THEMES = {'sami': '银凇止境', 'blackflow': '黑流树海', 'phantom': '傀影与猩红孤钻',
+          'mizuki': '水月与深蓝之树', 'sarkaz': '萨卡兹的无终奇语', 'jiegarden': '界园志异'}
+THEME_IDS = {t.lower(): t for t in ('Sami', 'BlackFlow', 'Phantom', 'Mizuki', 'Sarkaz', 'JieGarden')}
 RUN = re.compile(r'[a-f0-9]{32}')
 NEXT = 'Sami@Roguelike@NextLevel'
 
@@ -91,7 +93,7 @@ def _level_retry(folder, event):
 def _segment(folder, theme):
     events = list(_events(_read(folder / 'events.ndjson')))
     params = _object(_read(folder / 'params.json'))
-    expected = 'Sami' if theme == 'sami' else 'BlackFlow'
+    expected = THEME_IDS[theme]
     if params.get('theme', expected) != expected:
         return None
     cores = params.get('core_char_list')
@@ -103,9 +105,10 @@ def _segment(folder, theme):
     retry = None
     parent = ''
     recovered_floor = ''
-    if theme == 'sami':
+    if theme != 'blackflow':
         ticket = _object(_read(folder / 'resumed.json'))
         parent = _name(ticket.get('run_id'))
+    if theme == 'sami':
         if ticket.get('level_retry') is True and battles:
             recovered_floor = _name(ticket.get('floor'))
         retry = _level_retry(folder, events[-1]) if events else None
@@ -119,7 +122,7 @@ def _segment(folder, theme):
                 and battles[-1]['outcome'] == 'unknown' and not battles[-1].get('evidence')
                 and (folder / 'manual-victory.png').is_file()):
             battles[-1]['outcome'] = 'manual'
-    else:
+    elif theme == 'blackflow':
         report = _object(_read(folder / 'result.json'))
         rows = report.get('battles')
         if (report.get('aligned') is True and isinstance(rows, list) and len(rows) == len(battles)
@@ -186,6 +189,7 @@ def review(base, theme):
         if segment is not None:
             parts[folder.name] = segment
     stages = defaultdict(Counter)
+    comparable = defaultdict(Counter)
     setups = defaultdict(Counter)
     totals = Counter()
     incidents = []
@@ -204,6 +208,7 @@ def review(base, theme):
                 difficulty = settlement['difficulty']
         elif any(p['battles'] or p['started'] or p['settlements'] for p in group):
             incomplete += 1
+        seen = Counter(_name(b['name']) for p in group for b in p['battles'])
         for part in group:
             totals.update(part['checks'])
             if part['retry']:
@@ -214,6 +219,8 @@ def review(base, theme):
             for battle in part['battles']:
                 name = _name(battle['name'])
                 outcome = battle['outcome']
+                if opener and difficulty is not None and good and seen[name] == 1:
+                    comparable[name, opener, difficulty][outcome] += 1
                 for counter in (totals, stages[name], setups[opener, difficulty]):
                     counter[outcome] += 1
                     counter['voided'] += bool(battle.get('voided'))
@@ -223,7 +230,13 @@ def review(base, theme):
     def by_time(item):
         return item['at']
 
+    focus = [dict(name=name, opener=opener, difficulty=difficulty, **_rate(c))
+             for (name, opener, difficulty), c in comparable.items()
+             if trial_ready(c["win"] + c["loss"], c["loss"])
+             and c["win"] + c["loss"] > c["manual"] + c["unknown"]]
+    focus.sort(key=lambda row: (-row["losses"], row["wins"], row["name"], row["difficulty"]))
     return dict(theme=THEMES[theme], segments=len(parts), omitted=max(0, len(candidates) - LIMIT),
+                focus=focus,
                 settled=settled, cleared=cleared, incomplete=incomplete, **_rate(totals),
                 checks=totals['checks'], unconfirmed=totals['unconfirmed'],
                 stages=[dict(name=name, **_rate(counts)) for name, counts in sorted(

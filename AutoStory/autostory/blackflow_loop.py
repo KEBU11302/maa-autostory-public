@@ -14,12 +14,14 @@ import uuid
 import care
 import shift243 as shift
 from . import blackflow as bf
+from . import rogue_host as host, sami_network as network
+from .rogue_supervisor import BACKOFF
 from .blackflow_recovery import paused_floor, shop_timeout
 from .blackflow_watch import MAP_STALL
 from .blackflow_report import write_page
 from .common import (DATA, MAA, ROOT, DeviceLock, arm_stop_threshold,
                      check_stop, now, read_json, settings, write_json)
-from .runtime_state import (TaskBusy, TaskLock, make_identity, process_creation_marker,
+from .runtime_state import (TaskBusy, TaskLock, identity_alive, make_identity, process_creation_marker,
                             task_lock_path, task_running)
 
 BASE = bf.BASE
@@ -169,10 +171,10 @@ def prepare(yield_home):
         care.need(not task_running(DATA) and cfg.get("device") == care.SERIAL
                   and cfg.get("mumu", {}).get("index") == 0
                   and cfg["mumu"].get("name") == "明日方舟", "设备配置变更或任务占用")
-        d = care.LocalDevice()
+        d, launched = host.connect(check_idle)
         d.guard()
         vision = bf.navigation.reader()
-        im = d.shot()
+        im = host.wake_cached(d, vision, check_idle, launched=launched)
         if bf.portal(im, MAA):
             care.need(bf.navigation.difficulty(vision, im) == bf.TARGET, "保密等级变化")
             if not yield_home:
@@ -192,6 +194,82 @@ def prepare(yield_home):
             check()
             bf.navigation.enter(d, vision, lambda a: bf.portal(a, MAA),
                                 lambda: care.startup.foreground(d) == care.startup.GAME)
+
+
+def check_idle():
+    check()
+    care.idle()
+    if task_running(DATA):
+        raise host.WaitForHost("等待其他任务")
+
+
+def crash_record(folder, accepted):
+    """Rebuild only this parent's interrupted log, never manufacture a settlement."""
+    state = read_json(folder / "state.json", {})
+    active = read_json(folder.parent / "loop.json", {})
+    if (state.get("state") != "running" or state.get("folder") != folder.name
+            or active.get("current") != folder.name or active.get("state") != "running"
+            or active.get("accepted_ns") != accepted or state.get("accepted_ns") != accepted
+            or state.get("chapter") != "BlackFlow" or not state.get("pid_created")
+            or identity_alive(state) or state.get("mode") != active.get("mode")
+            or (folder / "next.json").exists() or (folder / "result.json").exists()
+            or (folder / "terminal.json").exists()
+            or state.get("version") != bf.run_engine(folder, True, preview=True)[1]):
+        return None
+    params = read_json(folder / "params.json")
+    if params != bf.parameters("mechanic", continuous=True):
+        return None
+    check()
+    result = bf.process_run(folder, params, state["version"], "error", state["started"], state["mode"])
+    write_json(folder / "state.json", dict(state, state="error", updated=now(), message="工作进程异常退出"))
+    return result
+
+
+def recover_host(folder, accepted, floor):
+    """Release both locks between attempts. Never follow a new run after the handoff."""
+    failures = 0
+    vision = bf.navigation.reader()
+    titles = read_json(MAA / "resource/tasks/Roguelike/BlackFlow.json")["BlackFlow@Roguelike@NextLevel"]["text"]
+    original = read_json(folder / "state.json")
+    def guard():
+        check_idle()
+        if reservation():
+            raise host.WaitForHost("等待其他任务")
+        active = read_json(folder.parent / "loop.json", {})
+        if (active.get("current") != folder.name or active.get("accepted_ns") != accepted
+                or active.get("state") != "running" or original.get("accepted_ns") != accepted
+                or original.get("state") != "error" or identity_alive(original)
+                or read_json(folder / "state.json") != original or (folder / "next.json").exists()
+                or (folder / "terminal.json").exists()):
+            raise RuntimeError("黑流原局状态变化，停止恢复")
+    def observe(im):
+        dialog = network.dialog(vision, im)
+        if dialog:
+            return dialog
+        if bf.navigation.idle_map(vision, im, titles[floor-1]):
+            return "map"
+        if bf.portal(im, MAA):
+            raise RuntimeError("黑流已返回入口，未自动开始新局")
+    while True:
+        check()
+        if reservation() or task_running(DATA) or shift.busy():
+            delay(15)
+            continue
+        try:
+            with TaskLock(task_lock_path(DATA)), DeviceLock():
+                d, launched = host.connect(guard)
+                if not floor:
+                    raise RuntimeError("已核实原设备，黑流缺少可恢复地图证据")
+                if launched:
+                    host.wake_cached(d, vision, guard, launched=True)
+                network.recover(d, guard, observe, None, lambda kind, im: kind, lambda *args: None)
+                guard()
+                return
+        except Exception as exc:
+            if not host.transient(exc) and not isinstance(exc, TaskBusy):
+                raise
+            delay(BACKOFF[min(failures, len(BACKOFF)-1)])
+            failures += 1
 
 
 def wait_for_map(folder, floor):
@@ -263,18 +341,19 @@ def single(folder, accepted, *, paused=False, adaptive=False):
         except subprocess.CalledProcessError:
             check()
             result = read_json(folder / "result.json", {})
+            if not result and not flag:
+                result = crash_record(folder, accepted) or {}
             if result.get("state") != "error" or (paused and (folder / "events.ndjson").stat().st_size <= before):
                 raise
             floor = paused_floor(folder, result, care.SERIAL)
+            interruption = read_json(folder / "state.json", {}).get("message")
+            if interruption in ("设备或游戏不在前台", "等待网络恢复", "工作进程异常退出"):
+                recover_host(folder, accepted, floor)
             if not floor:
                 raise
-            interruption = read_json(folder / "state.json", {}).get("message")
             if interruption != MAP_STALL and shop_timeout(folder):
                 print(now(), "行商购买确认超时，核实商店后离开", flush=True)
                 leave_stalled_shop(floor)
-            if interruption == "设备或游戏不在前台":
-                print(now(), "前台检测中断，等待原局地图", flush=True)
-                wait_for_map(folder, floor)
             print(now(), "核对原局地图后续接一次", flush=True)
             return single(folder, accepted, paused=True, adaptive=adaptive)
     return read_json(folder / "result.json", {})
@@ -325,6 +404,7 @@ def supervise(accepted, after, marker, first, resume=None, *, adaptive=False):
             if not history or history[-1]["started_at"] < first or not settled(history[-1]):
                 raise RuntimeError("原批次未确认结算，保留现场")
         yielding = ""
+        failures = 0
         while True:
             check()
             reason = "" if resume else reservation()
@@ -349,6 +429,14 @@ def supervise(accepted, after, marker, first, resume=None, *, adaptive=False):
             except TaskBusy:
                 delay(15)
                 continue
+            except Exception as exc:
+                if not host.transient(exc):
+                    raise
+                note("waiting", str(exc))
+                delay(BACKOFF[min(failures, len(BACKOFF)-1)])
+                failures += 1
+                continue
+            failures = 0
             yielding = reason
             if reason:
                 note("waiting", "已回首页让行：" + reason)
@@ -392,6 +480,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.preview:
         from .blackflow_report import LABELS
+        if trial := bf.run_engine(None, False, preview=True)[0]:
+            from .tactics_native import preview_message
+            print(preview_message(trial))
         plan = bf.focus_plan(bf.results(BASE), bf.parameters("mechanic", continuous=True),
                              bf.binary_version(), MAA)
         print(f"机械师开局 · 保密等级 {bf.TARGET} · {len(plan)} 张候选地图 · 离线预览")

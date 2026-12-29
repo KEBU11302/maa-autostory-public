@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import traceback
 import shutil
 import subprocess
 import sys
 import time
 
 from . import rogue_policy as policy
+from . import rogue_checkpoint as proof, rogue_host as host, rogue_supervisor as supervisor
+from . import sami_network as network
 from .common import DATA, MAA, ROOT, DeviceLock, arm_stop_threshold, now, read_json, write_json
 from .rogue_evidence import key
-from .runtime_state import TaskLock, clear_claim, make_identity, task_lock_path, task_running, write_claim
+from .runtime_state import TaskBusy, TaskLock, clear_claim, make_identity, task_lock_path, task_running, write_claim
 
 STANDARD = ("Phantom", "Mizuki", "Sarkaz", "JieGarden")
 STOP_TASKS = ("Continue", "Abandon", "AbandonConfirm", "ExitThenAbandon")
@@ -34,8 +38,14 @@ def parameters(theme, difficulty=-1):
                 stop_at_max_level=False, stop_at_final_boss=False)
 
 
-def guards(theme):
-    return {theme + "@Roguelike@" + task: {"action": "Stop", "next": []} for task in STOP_TASKS}
+def guards(theme, *, resume=False):
+    prefix = theme + "@Roguelike@"
+    rules = {prefix + task: {"action": "Stop", "next": []} for task in STOP_TASKS}
+    if resume:
+        rules[prefix+"StartExplore"] = {"action": "Stop", "next": [], "onErrorNext": []}
+        rules[prefix+"Begin"] = {"next": [prefix+"Stages"], "onErrorNext": []}
+        rules[prefix+"Stages"] = {"onErrorNext": []}
+    return rules
 
 
 def portal(vision, image, theme, maa=MAA):
@@ -76,12 +86,14 @@ def verify_portal(device, vision, theme, check):
         time.sleep(.4)
 
 
-def verified_settlement(events, target):
+def verified_settlement(events, target, *, theme=None, resumed=False):
+    if theme and not proof.bound(events, theme, resumed):
+        return None
     settlements = [e.get("details") for e in events if key(e) == "RoguelikeSettlement"]
-    if len(settlements) != 1 or sum(key(e) == "StartExplore" for e in events) != 1:
+    if len(settlements) != 1 or sum(key(e) == "StartExplore" for e in events) != int(not resumed):
         return None
     order = [key(e) for e in events if key(e) in ("StartExplore", "RoguelikeSettlement", "StageInfo")]
-    if order[0] != "StartExplore" or order[-1] != "RoguelikeSettlement":
+    if (not resumed and order[0] != "StartExplore") or order[-1] != "RoguelikeSettlement":
         return None
     result = settlements[0]
     if (not isinstance(result, dict) or type(result.get("difficulty")) is not int
@@ -94,30 +106,59 @@ def verified_settlement(events, target):
 def run_once(theme, target, accepted):
     import care
     from . import blackflow_loop as loop, blackflow_navigation as nav
-    from .core import Core
+    from .core import Core, CoreTaskError
     from .rogue_watch import ProgressWatch
-    params = parameters(theme, target)
+    attempt = os.environ.get("AUTOSTORY_ROGUE_ATTEMPT", "")
+    restore = os.environ.get("AUTOSTORY_ROGUE_RESTORE", "")
+    params = parameters(theme, -1 if restore else target)
     base = DATA / theme.lower()
     arm_stop_threshold(accepted)
     def check():
+        supervisor.check_parent()
         loop.check()
         check_session(accepted)
 
-    with TaskLock(task_lock_path(DATA)), DeviceLock():
+    def available():
         check()
-        if task_running(DATA) or loop.reservation():
-            raise RuntimeError("其他任务正在执行或即将到期，停止开局")
+        if task_running(DATA) or loop.reservation() or loop.shift.busy():
+            raise host.WaitForHost("等待其他任务或模拟器空闲")
+        care.idle()
+        if restore and supervisor.owned(base, theme, accepted, restore) != prior:
+            raise RuntimeError("原局身份或结算状态已变化")
+
+    with TaskLock(task_lock_path(DATA)), DeviceLock():
+        prior = supervisor.owned(base, theme, accepted, restore) if restore else None
+        if restore and (not prior or prior.get("target") != target):
+            raise RuntimeError("续接身份或难度变化")
+        available()
         if shutil.disk_usage(DATA).free < 2 * 1024**3:
             raise RuntimeError("磁盘剩余不足 2 GiB")
-        device = care.LocalDevice()
+        device, launched = host.connect(available)
         vision = nav.reader()
-        verify_portal(device, vision, theme, check)
+        allowed = proof.titles(MAA, theme)
+        floor = (prior or {}).get("checkpoint")
+        if launched:
+            host.wake_cached(device, vision, available, launched=True)
+        if restore:
+            if floor not in allowed:
+                raise RuntimeError("缺少同局楼层证据，已核实原设备")
+            network.recover(device, available,
+                            lambda im: proof.observe(vision, im, theme, floor, allowed),
+                            None, lambda kind, im: kind, lambda *args: None)
+        else:
+            verify_portal(device, vision, theme, available)
         identity = make_identity("roguelike", theme)
+        identity.update(session_ns=accepted, attempt=attempt, target=target)
         folder = base / identity["run_id"]
         folder.mkdir(parents=True)
         write_json(folder / "params.json", params)
-        prepared = policy.prepare(folder, MAA, params, policy.file_version(MAA / "MaaCore.dll"))
-        write_json(folder / "overlay/resource/tasks/protect.json", guards(theme))
+        ticket = dict(run_id=prior["run_id"], floor=floor) if restore else None
+        if ticket:
+            write_json(folder / "resumed.json", ticket)
+        prepared = policy.prepare(folder, MAA, params, policy.file_version(MAA / "MaaCore.dll"), ticket)
+        if not prepared:
+            raise RuntimeError("续接作业版本缺失")
+        write_json(folder / "overlay/resource/tasks/protect.json", guards(theme, resume=bool(restore)))
         events, watch = [], ProgressWatch()
         progress, fighting = time.monotonic(), False
 
@@ -128,7 +169,10 @@ def run_once(theme, target, accepted):
         def hook(event):
             nonlocal progress, fighting
             task = key(event)
-            if task in STOP_TASKS:
+            if task in proof.TERMINAL:
+                identity.update(terminal=True, checkpoint=None)
+                status("running", task)
+            if task in STOP_TASKS or (restore and task == "StartExplore"):
                 raise RuntimeError("检测到已有存档，停止操作")
             if event.get("msg") == 20002 and not fighting:
                 watch.action(task, (event.get("details") or {}).get("action"), time.monotonic())
@@ -141,10 +185,12 @@ def run_once(theme, target, accepted):
                 print(json.dumps(event, ensure_ascii=False), file=out)
             if task == "StartExplore" and sum(key(e) == task for e in events) > 1:
                 raise RuntimeError("重复开局，停止操作")
+            identity["event_bytes"] = (folder / "events.ndjson").stat().st_size
+            identity["checkpoint"] = proof.floor_after(core.events.copy(), theme, allowed, floor)
             if task != "NextLevel":
                 progress, fighting = time.monotonic(), task == "StageInfo"
                 watch.reset(None, progress)
-                status("running", task + " " + str(event.get("details", {}).get("name", "")))
+            status("running", task + " " + str(event.get("details", {}).get("name", "")))
 
         last = 0
         def poll():
@@ -154,7 +200,8 @@ def run_once(theme, target, accepted):
             if t - progress > 780 or not fighting and watch.repeated(t):
                 raise RuntimeError("探索停滞，保留现场")
             if t - last >= 6:
-                device.guard()
+                if network.probe(device, vision):
+                    raise host.WaitForHost("等待网络或原设备")
                 last = t
 
         core = None
@@ -162,22 +209,46 @@ def run_once(theme, target, accepted):
         try:
             status("running", "核对原生入口")
             core = Core(device, user_dir=folder / "maa", overlay=folder / "overlay")
-            verify_portal(device, vision, theme, check)
+            core.rogue_terminal = folder / "terminal.json"
+            if restore:
+                for _ in range(2):
+                    check()
+                    device.guard()
+                    if not proof.on_map(vision, device.shot(), theme, floor, allowed):
+                        raise RuntimeError("原局地图变化，停止续接")
+                    time.sleep(.4)
+            else:
+                verify_portal(device, vision, theme, check)
+            check()
             if loop.reservation():
                 raise RuntimeError("已有任务预约，不再开局")
             core.run("Roguelike", params, 5400, hook, poll)
             core.close()
+            result = verified_settlement(core.events, target, theme=theme, resumed=bool(restore))
             core = None
-            result = verified_settlement(events, target)
             if result is None:
                 raise RuntimeError("未取得唯一且难度一致的结算，停止连刷")
             row = policy.record(folder, prepared)
-            if not row["aligned"] or not row["core_seen"]:
+            if not row["aligned"] or (not restore and not row["core_seen"]):
                 raise RuntimeError("战斗或开局记录无法核实，停止连刷")
             status("done", f'难度 {result["difficulty"]} · ' + ("通关" if result["game_pass"] else "未通关"))
         except BaseException as exc:
-            status("blocked", str(exc))
-            raise
+            if core and not identity.get("terminal") and isinstance(exc, CoreTaskError):
+                core.close()
+                try:
+                    if network.probe(device, vision):
+                        exc = host.WaitForHost("等待网络或原设备")
+                except Exception as probe_error:
+                    exc = probe_error
+            retry = host.transient(exc)
+            status("waiting" if retry else "blocked", str(exc))
+            if retry and core and identity.get("checkpoint"):
+                core.close()
+                try:
+                    policy.record(folder, prepared)
+                except (OSError, ValueError, KeyError):
+                    print("缺少完整部署日志，不纳入选策")
+            raise exc
         finally:
             try:
                 if core:
@@ -204,6 +275,27 @@ def main(argv=None):
             note = ("黑流使用独立选策" if name == "BlackFlow" else
                     f'可调整核心顺序 {len(book["priority"])} 张')
             print(f'{policy.THEMES[name]} ({name}) · MAA 作业 {len(book["original"])} 张 · {note}')
+            if args.theme == "BlackFlow":
+                from . import blackflow as bf
+                from .rogue_review import review
+                history = bf.results(bf.BASE)
+                choices = bf.focus_plan(history, bf.parameters("mechanic", continuous=True),
+                                        bf.binary_version(), MAA)
+                for item in review(DATA, "blackflow")["focus"]:
+                    if item["difficulty"] != bf.TARGET or item["opener"] != "机械师":
+                        continue
+                    row = choices.get(item["name"])
+                    observed = f'{item["name"]} · 复盘 {item["wins"]} 胜 {item["losses"]} 负'
+                    if row:
+                        print(observed, f'· 同版本原版 {row["native_losses"]} 负 / {row["native_total"]} 场',
+                              f'· {row["variant"]} · {row["reason"]}')
+                    else:
+                        print(observed, "· 暂无已核实的替代作业")
+            elif args.theme in STANDARD and args.difficulty >= 0:
+                plan = policy.decide(DATA/name.lower(), book, parameters(name, args.difficulty),
+                                     policy.file_version(MAA / "MaaCore.dll"))
+                for stage, row in plan["records"].items():
+                    print(f'{stage} · 同版本原版 {row["losses"]} 负 / {row["native"]} 场 · {row["reason"]}')
         return 0
     if args.theme not in STANDARD:
         parser.error("请选择 Phantom、Mizuki、Sarkaz 或 JieGarden。黑流、银凇使用专属入口。")
@@ -212,16 +304,39 @@ def main(argv=None):
             run_once(args.theme, args.difficulty, args.worker)
         except InterruptedError as exc:
             print(str(exc))
-            return 10
+            return supervisor.STOPPED
+        except Exception as exc:
+            if host.transient(exc) or isinstance(exc, TaskBusy):
+                print(str(exc), flush=True)
+                return host.RETRY
+            traceback.print_exc()
+            return supervisor.BLOCKED
         return 0
+    from . import blackflow_loop as loop
     accepted = time.time_ns()
+    arm_stop_threshold(accepted)
+
+    def check():
+        check_session(accepted)
+        loop.check()
+
     with TaskLock(DATA / "rogue_standard.lock"):
-        for _ in range(args.runs):
+        parent = supervisor.Supervisor(DATA / args.theme.lower(), args.theme, accepted, check)
+        completed = 0
+        while completed < args.runs:
+            check()
+            if loop.reservation() or task_running(DATA) or loop.shift.busy():
+                parent.wait("等待其他任务", 15)
+                continue
             code = subprocess.call([sys.executable, "-B", "-X", "utf8", "-u", "-m",
                                     "autostory.rogue_loop", "--run", "--theme", args.theme,
-                                    "--difficulty", str(args.difficulty), "--worker", str(accepted)], cwd=ROOT)
+                                    "--difficulty", str(args.difficulty), "--worker", str(accepted)],
+                                   cwd=ROOT, env=parent.environment())
+            if parent.retry(code):
+                continue
             if code:
-                return 0 if code == 10 else code
+                return 0 if code == supervisor.STOPPED else code
+            completed += 1
     return 0
 
 

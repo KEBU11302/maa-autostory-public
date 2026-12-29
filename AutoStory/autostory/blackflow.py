@@ -89,6 +89,12 @@ def binary_version():
         return hashlib.file_digest(f, "sha256").hexdigest()[:16]
 
 
+def run_engine(folder, resume, *, preview=False):
+    from . import tactics_native, sami_native
+    trial = tactics_native.select("BlackFlow", folder, folder if resume else None, preview=preview)
+    return trial, sami_native.digest(trial / "MaaCore.dll")[:16] if trial else binary_version()
+
+
 def process_run(folder, params, version, state, started_at, mode="adaptive"):
     manifest = read_json(folder / "manifest.json", {})
     locations = {}
@@ -169,7 +175,12 @@ def run_one(folder, args):
     tickets = False
     resume = getattr(args, "resume_opening", None) or resume_map
     # Use a hash of the running binary as the version boundary even for custom builds.
-    version = binary_version()
+    trial, version = run_engine(folder, resume)
+    save_report = None
+    if trial:
+        from . import tactics_native
+        save_report = tactics_native.bind_report()
+    policy_version = binary_version() if trial and not resume else version
     history = results(BASE)
     mode = "native" if args.native else ("focused" if continuous else "adaptive")
     if resume:
@@ -228,9 +239,9 @@ def run_one(folder, args):
     if resume:
         manifest = read_json(folder / "manifest.json")
     elif mode == "focused":
-        manifest = focus_plan(history, params, version, MAA, folder / "overlay")
+        manifest = focus_plan(history, params, policy_version, MAA, folder / "overlay")
     else:
-        past = list(samples(history, profile_id(params, version), TARGET, include_rejections=True))
+        past = list(samples(history, profile_id(params, policy_version), TARGET, include_rejections=True))
         def choose(name, revision):
             return "native" if args.native else select(past, name, revision)
         manifest = build_overlay(MAA, folder / "overlay", choose)
@@ -249,7 +260,7 @@ def run_one(folder, args):
         route = "no_employ_bonus"
         log("黑流树海 · 应急助力只执行离开，本局取消该节点的额外优先级")
     ident = make_identity("roguelike", "BlackFlow")
-    ident["accepted_ns"] = args.accepted
+    ident.update(accepted_ns=args.accepted, folder=folder.name, version=version, mode=mode)
     state, message = "running", "黑流树海 · 准备探索"
     core = None
     last, progress, repeats, starts = 0, time.monotonic(), 0, 0
@@ -348,6 +359,10 @@ def run_one(folder, args):
             last = t
             if not d.ready() or foreground(d) != GAME:
                 raise RuntimeError("设备或游戏不在前台")
+            if continuous and not fighting and starts == 1:
+                from .sami_network import dialog
+                if dialog(vision, d.shot()):
+                    raise RuntimeError("等待网络恢复")
             if watch and not fighting:
                 reason = watch.check(t, map_still_idle)
                 if reason:
@@ -374,7 +389,10 @@ def run_one(folder, args):
             if args.collect:
                 collect_rewards()
         check_stop()
-        core = Core(d, overlay=folder / "overlay", user_dir=folder / "maa")
+        core = Core(d, overlay=folder / "overlay", user_dir=folder / "maa",
+                    **({"native_home": trial} if trial else {}))
+        if continuous:
+            core.rogue_terminal = folder / "terminal.json"
         if resume_map:
             if (not navigation.idle_map(vision, d.shot(folder / "map.png"), titles[floor - 1])
                     or foreground(d) != GAME):
@@ -402,6 +420,10 @@ def run_one(folder, args):
     except BaseException as exc:
         state = "stopped" if isinstance(exc, InterruptedError) else "error"
         message = str(exc)
+        if continuous:
+            from .rogue_host import transient
+            if transient(exc):
+                message = "设备或游戏不在前台"
         if not resume and isinstance(exc, CoreTaskError):
             preliminary = process_run(folder, params, version, state, ident["started"], mode)
             if retryable_opening(folder, preliminary, d.serial):
@@ -413,6 +435,8 @@ def run_one(folder, args):
         try:
             if core:
                 core.close()
+                if save_report:
+                    save_report(folder, "BlackFlow")
             result = process_run(folder, params, version, state, ident["started"], mode)
             if state == "done":
                 s = result["settlement"]
