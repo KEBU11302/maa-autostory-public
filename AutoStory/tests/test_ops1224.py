@@ -127,6 +127,20 @@ class CareRetryTests(unittest.TestCase):
         self.assertFalse(self.care.retryable(InterruptedError('已停止')))
         self.assertFalse(self.care.retryable(OSError('x')))
 
+    def test_material_batch_shares_across_all_shortages_without_forecasting_real_drops(self):
+        stages = {'4-2':'30023', '5-5':'30043', '3-8':'30033'}
+        progress = {k+':normal':dict(state='cleared', stars=3) for k in stages}
+        stocks = {m:10 for m in stages.values()}
+        with patch.object(self.care, 'stage_info', return_value={'cost':18}):
+            first = self.care.choose(108, stocks, progress, False)
+            self.assertEqual(first, ('3-8', 2, '30033'))
+            self.assertEqual(set(stocks.values()), {10})
+            self.assertEqual(self.care.choose(108, stocks, progress, False, {'3-8'})[:2], ('4-2', 3))
+            stocks['30043'] = 0
+            self.assertEqual(self.care.choose(108, stocks, progress, False)[:2], ('5-5', 6))
+            self.assertEqual(self.care.choose(35, stocks, progress, False)[:2], ('5-5', 1))
+            self.assertIsNone(self.care.choose(17, stocks, progress, False))
+
     def test_prior_spent_only_allows_empty_records(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / '20261224-08'
@@ -141,6 +155,47 @@ class CareRetryTests(unittest.TestCase):
             self.assertTrue(self.care.prior_spent(folder))
             (folder / 'result.json').write_text('[broken', encoding='utf-8')
             self.assertTrue(self.care.prior_spent(folder))
+
+    def test_budget_accounts_for_confirmed_and_unsettled_fights(self):
+        with patch.object(self.care, 'settings', return_value={'max_sanity_per_run': 200}):
+            self.assertEqual(self.care.remaining_budget(), 200)
+            self.assertEqual(self.care.remaining_budget(36 + 18), 146)
+            self.assertEqual(self.care.remaining_budget(200), 0)
+            for bad in (True, 0.5, -1, 201):
+                with self.assertRaisesRegex(RuntimeError, '续跑预算无效'):
+                    self.care.remaining_budget(bad)
+        with patch.object(self.care, 'settings', return_value={'max_sanity_per_run': 0}):
+            with self.assertRaisesRegex(RuntimeError, '刷关预算无效'):
+                self.care.remaining_budget()
+
+    def test_unsettled_batch_is_not_a_free_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for entry in ({'step': 'fight-01-5-5'}, {'current': {'verified': 2}},
+                          {'step': 'settled-01-5-5'}, {'prior_budget': 54}):
+                with self.subTest(entry=entry):
+                    put(folder / 'result.json', dict(entry, fights=[], spent=0))
+                    self.assertTrue(self.care.prior_spent(folder))
+            put(folder / 'result.json', {'step': 'check-01-5-5'})
+            put(folder / 'depot.json', [])
+            self.assertFalse(self.care.prior_spent(folder))
+            put(folder / '01-5-5.json', {'events': [{'what': 'FightTimes'}]})
+            self.assertTrue(self.care.prior_spent(folder))
+
+    def test_old_interrupted_archive_cannot_restart_on_full_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'care'
+            put(root / '20261224-08.attempt-01' / 'result.json',
+                dict(state='stopped', step='fight-01-5-5', current={'verified': 2},
+                     spent=0, fights=[]))
+            with (patch.object(self.care, 'ROOT', root),
+                  patch.object(self.care, 'now', return_value='2026-12-24T08:02:00+08:00'),
+                  patch.object(self.care, 'attempt_once') as attempt,
+                  patch.object(self.care, 'arm_stop_threshold')):
+                with self.assertRaisesRegex(RuntimeError, '历史尝试有作战记录'):
+                    self.care.run()
+            attempt.assert_not_called()
+            self.assertFalse((root / '20261224-08').exists())
 
     def test_archive_attempt_keeps_the_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -180,6 +235,41 @@ class CareRetryTests(unittest.TestCase):
             self.assertEqual(wait.call_count, 1)
             self.assertTrue((root / '20261224-08.attempt-01' / 'attempt.json').is_file())
             self.assertFalse((root / '20261224-08').exists())
+            stamp = json.loads((root / 'starts/20261224-08.json').read_text(encoding='utf-8'))
+            self.assertEqual((stamp['state'], stamp['attempt']), ('finished', 2))
+
+    def test_care_preflight_failure_visible_without_reserving_slot(self):
+        from autostory import ops
+        when = dt.datetime.fromisoformat('2026-12-24T08:02:00+08:00')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'care'
+            def fail(folder):
+                self.assertEqual(ops.care_task(tmp, when)['state_label'], '启动检查中')
+                raise RuntimeError('缺少本机账号或理智模板')
+            with (patch.object(self.care, 'ROOT', root),
+                  patch.object(self.care, 'now', return_value=when.isoformat()),
+                  patch.object(self.care, 'attempt_once', side_effect=fail),
+                  patch.object(self.care, 'arm_stop_threshold')):
+                with self.assertRaisesRegex(RuntimeError, '模板'):
+                    self.care.run()
+            self.assertFalse((root / '20261224-08').exists())
+            task = ops.care_task(tmp, when)
+            self.assertIn('模板', task['message'])
+            self.assertEqual(task['alerts'][0]['key'], 'care:preflight:20261224-08')
+
+    def test_existing_no_spend_result_cannot_be_archived_by_second_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'care'
+            result = root / '20261224-08/result.json'
+            put(result, {'state': 'done', 'fights': [], 'spent': 0})
+            with (patch.object(self.care, 'ROOT', root),
+                  patch.object(self.care, 'now', return_value='2026-12-24T08:02:00+08:00'),
+                  patch.object(self.care, 'attempt_once') as attempt,
+                  patch.object(self.care, 'arm_stop_threshold')):
+                self.care.run()
+            attempt.assert_not_called()
+            self.assertTrue(result.exists())
+            self.assertFalse((root / 'starts/20261224-08.json').exists())
 
     def test_run_does_not_retry_after_spending_any_sanity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -592,6 +682,7 @@ class NotifyTests(unittest.TestCase):
         finally:
             server.shutdown()
             worker.join()
+            server.server_close()
 
 
 if __name__ == '__main__':

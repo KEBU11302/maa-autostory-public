@@ -63,6 +63,7 @@ def verify_runs(events,stage,times,*,final=True):
     totals={}
     issues=[]
     task_id=None
+    owner=None
     for event in events:
         if (not isinstance(event,dict) or event.get('msg')!=20003
                 or event.get('taskchain')!='Fight'):
@@ -73,7 +74,9 @@ def verify_runs(events,stage,times,*,final=True):
         details=event.get('details')
         if task_id is None:
             task_id=event.get('taskid')
-        if task_id is None or event.get('taskid')!=task_id or not isinstance(details,dict):
+            owner=event.get('uuid')
+        if (type(event.get('taskid')) is not int or event['taskid']<=0 or event['taskid']!=task_id
+                or event.get('uuid')!=owner or not isinstance(details,dict)):
             issues.append('任务编号或回调内容异常')
             current=None
             continue
@@ -85,7 +88,7 @@ def verify_runs(events,stage,times,*,final=True):
             elif details.get('finished') is True:
                 if index!=times:
                     issues.append('核心提前结束')
-            elif index!=len(started) or index==times or details.get('series')!=1:
+            elif index!=len(started) or index==times or type(details.get('series')) is not int or details['series']!=1:
                 issues.append('场次不连续或连战设置异常')
             elif index!=len(verified):
                 issues.append('上一场结算未核实')
@@ -98,7 +101,7 @@ def verify_runs(events,stage,times,*,final=True):
             issues.append('重复或缺少场次的结算')
         elif not isinstance(target,dict) or target.get('stageCode')!=stage:
             issues.append('结算关卡不匹配')
-        elif details.get('stars')!=3:
+        elif type(details.get('stars')) is not int or details['stars']!=3:
             issues.append('未确认三星')
         else:
             verified.add(current)
@@ -113,7 +116,7 @@ def verify_runs(events,stage,times,*,final=True):
         current=None
     if final and len(verified)<times:
         issues.append('缺少同关三星结算')
-    return {'stage':stage,'requested':times,'verified':len(verified),
+    return {'stage':stage,'requested':times,'started':len(started),'verified':len(verified),
             'drops':totals,'issues':list(dict.fromkeys(issues))}
 
 

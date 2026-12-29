@@ -17,7 +17,7 @@ from autostory.core import Core
 from autostory.device import Device, Vision
 from autostory.navigation import Navigator
 from autostory.home_observation import navigation_regions
-from autostory.runtime_state import TaskBusy, TaskLock, task_lock_path, task_running
+from autostory.runtime_state import TaskBusy, TaskLock, make_identity, task_lock_path, task_running
 
 ROOT = DATA / 'care'
 SERIAL = '127.0.0.1:16384'
@@ -146,13 +146,30 @@ def choose(ap, stocks, progress, live, excluded=()):
                     and type(stocks.get(item)) is int and stocks[item] >= 0):
                 candidates.append((stocks[item], -cost, stage, item))
         if candidates:
-            candidates.sort()
-            stock, price, stage, item = candidates[0]
-            times = min(6, ap // -price)
-            if len(candidates) > 1:
-                times = min(times, max(1, (ap // -price + 1) // 2 + (candidates[1][0] - stock) // 2))
+            # Estimate a fair share across every affordable shortage in this
+            # pool. Only the first stage is dispatched. The next decision uses
+            # real drops, never the simulated inventory.
+            _, price, stage, item = min(candidates)
+            projected = dict(stocks)
+            times = 0
+            while times < 6 and ap >= -price:
+                _, cost, _, material = min(
+                    (projected[m], p, s, m) for _, p, s, m in candidates if -p <= ap)
+                ap += cost
+                projected[material] += 1
+                times += int(material == item)
             return stage, times, item
     return None
+
+
+def remaining_budget(prior_budget=0):
+    """Count confirmed spends and unresolved starts against the same slot cap."""
+    limit = settings().get('max_sanity_per_run')
+    if limit is None:
+        limit = 200
+    need(type(limit) is int and limit > 0, '刷关预算无效')
+    need(type(prior_budget) is int and 0 <= prior_budget <= limit, '续跑预算无效')
+    return limit - prior_budget
 
 
 def ready(d, vision):
@@ -268,11 +285,12 @@ class Routine:
             evidence.append(e)
             write_json(self.path / (key + '.json'), dict(params=params, detail=detail, events=evidence))
             summary = proxy.verify_runs(evidence, stage, count, final=False)
-            if e.get('what') == 'StageDrops':
+            if e.get('what') in ('FightTimes', 'StageDrops'):
                 self.note(current=summary)
             need(not summary['issues'], str(summary['issues']))
         events = self.core.run('Fight', params, timeout=proxy.timeout_for(count), event_hook=collect)
         summary = proxy.verify_runs(events, stage, count)
+        summary['cost'] = cost
         self.record['fights'].append(summary)
         for e in evidence:
             if e.get('what') != 'StageDrops':
@@ -296,9 +314,11 @@ class Routine:
             ap = self.chores('last-harvest', 'Custom', {'task_names': ['InfrastBegin']})
         self.note(state='done', step='home', remaining=ap, finished=now())
 
-    def execute(self):
+    def execute(self, *, prior_budget=0):
         self.note(step='start')
         try:
+            limit = remaining_budget(prior_budget)
+            self.note(prior_budget=prior_budget, budget=limit)
             self.note(initial=self.home('start'))
             # Only run the collection entry. The existing 243 job owns staffing.
             self.chores('harvest', 'Custom', {'task_names': ['InfrastBegin']})
@@ -306,8 +326,6 @@ class Routine:
             activity = None
             if ap >= 6:
                 ap = self.chores('depot', 'Depot', {})
-            limit = settings().get('max_sanity_per_run') or 200
-            need(type(limit) is int and limit > 0, '刷关预算无效')
             while ap >= 6 and limit - self.record['spent'] >= 6:
                 clock = dt.datetime.fromisoformat(now())
                 if activity is None:
@@ -365,14 +383,20 @@ def retryable(exc):
 
 
 def prior_spent(folder):
+    """Only allow an automatic retry if the previous pass never entered Fight."""
     try:
         record = read_json(folder / 'result.json', {}) if folder.exists() else {}
+        # A crash may leave callback evidence without an updated result.
+        if next(folder.glob('[0-9][0-9]-*.json'), None) is not None:
+            return True
     except (OSError, ValueError):
         # An unreadable result cannot prove that no sanity was spent.
         return True
     if not isinstance(record, dict):
         return True
-    return bool(record.get('fights')) or bool(record.get('spent'))
+    # spent and fights are committed at batch end, not at the first paid start.
+    return (any(record.get(k) for k in ('fights', 'spent', 'current', 'prior_budget'))
+            or str(record.get('step', '')).startswith(('fight-', 'settled-')))
 
 
 def archive_attempt(folder, number, error):
@@ -425,23 +449,53 @@ def attempt_once(folder):
 def run():
     need(__debug__, '请勿使用优化模式运行')
     arm_stop_threshold(time.time_ns())
-    folder = ROOT / slot(dt.datetime.fromisoformat(now()))
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            attempt_once(folder)
+    started = now()
+    folder = ROOT / slot(dt.datetime.fromisoformat(started))
+    # A preflight record must not reserve the result directory, which guards
+    # against repeating an already-started batch. Hold only this slot over retries.
+    starts = ROOT / 'starts'
+    with TaskLock(starts / f'{folder.name}.lock'):
+        if folder.exists():
+            print('本时段已有执行记录，不重复操作', folder, flush=True)
             return
-        except Exception as exc:
-            if (attempt >= MAX_ATTEMPTS or not retryable(exc)
-                    or prior_spent(folder)):
-                raise
-            print(now(), f'本轮因设备占用停止（{exc}），'
-                  f'{RETRY_DELAY} 秒后第 {attempt + 1} 次尝试', flush=True)
-            if folder.exists():
+        identity = make_identity('care', folder.name, started=started)
+        def publish(state, attempt, error=''):
+            try:
+                write_json(starts / f'{folder.name}.json',
+                           dict(identity, state=state, updated=now(), attempt=attempt,
+                                error=str(error)[:240]))
+            except OSError as exc:
+                print('日常启动记录写入失败', exc, flush=True)
+
+        attempt = 0
+        try:
+            # Older versions could archive a partially settled batch as idle.
+            for history in ROOT.glob(folder.name + '.attempt-*'):
+                need(not (history.is_dir() and prior_spent(history)),
+                     f'本时段历史尝试有作战记录，请核对结算和预算：{history.name}')
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                publish('starting', attempt)
                 try:
-                    archive_attempt(folder, attempt, exc)
-                except OSError:
-                    raise exc
-            retry_wait(RETRY_DELAY)
+                    attempt_once(folder)
+                except Exception as exc:
+                    if (attempt >= MAX_ATTEMPTS or not retryable(exc)
+                            or prior_spent(folder)):
+                        raise
+                    print(now(), f'本轮因设备占用停止（{exc}），'
+                          f'{RETRY_DELAY} 秒后第 {attempt + 1} 次尝试', flush=True)
+                    if folder.exists():
+                        try:
+                            archive_attempt(folder, attempt, exc)
+                        except OSError:
+                            raise exc
+                    publish('retry', attempt + 1, exc)
+                    retry_wait(RETRY_DELAY)
+                else:
+                    publish('finished', attempt)
+                    return
+        except (Exception, KeyboardInterrupt) as exc:
+            publish('stopped', attempt, exc)
+            raise
 
 
 if __name__ == '__main__':

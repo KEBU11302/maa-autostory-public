@@ -22,6 +22,18 @@ def result(code='UR-7',stars=3):
 
 
 class VerifyRuns(unittest.TestCase):
+    def test_interrupted_batch_counts_only_real_starts_for_the_same_task(self):
+        stream=[counter(0), result(), counter(1),result(),counter(2)]
+        row=pf.verify_runs(stream,'UR-7',5,final=False)
+        self.assertEqual((row['started'],row['verified'],row['requested']),(3,2,5))
+        self.assertEqual(row['issues'],[])
+        for events in ([dict(counter(0),uuid='a'),dict(result(),uuid='b')],
+                       [dict(counter(0),taskid=True),dict(result(),taskid=1)],
+                       [event('FightTimes',times_finished=0,series=True),result()]):
+            row=pf.verify_runs(events,'UR-7',1)
+            self.assertEqual(row['verified'],0)
+            self.assertTrue(row['issues'])
+
     def test_complete(self):
         stream=[counter(0),result(),counter(1),result(),
                 event('FightTimes',times_finished=2,finished=True)]

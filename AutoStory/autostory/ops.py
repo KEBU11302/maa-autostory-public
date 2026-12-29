@@ -26,7 +26,7 @@ from urllib import request as urllib_request
 from urllib.parse import urlsplit
 
 from . import __version__
-from . import duty
+from . import duty, sami_native
 from .common import DATA, ROOT, read_json, write_json
 from .runtime_state import identity_alive, reconcile_status
 
@@ -177,6 +177,37 @@ def _care_result(record):
     uncertain = not isinstance(fights, list)
     if uncertain:
         fights = []
+    spent = record.get('spent', 0)
+    if type(spent) is not int or spent < 0:
+        spent, uncertain = 0, True
+    reserved = 0
+    # A prior attempt carries its own explicit reservation.
+    prior_summary = None
+    prior = record.get('prior_attempt')
+    if isinstance(prior, dict):
+        paid, held = prior.get('verified_spent'), prior.get('unverified_reserved')
+        if (type(paid) is int and paid >= 0 and type(held) is int and held >= 0
+                and paid + held == record.get('prior_budget')):
+            prior_summary = prior.get('summary')
+            fights = [prior_summary, *fights]
+            spent += paid
+            reserved = held
+            uncertain |= held > 0
+        else:
+            uncertain = True
+    elif record.get('prior_budget'):
+        uncertain = True
+    current = record.get('current')
+    if isinstance(current, dict) and str(record.get('step', '')).startswith('fight-'):
+        detail = record.get('detail')
+        cost = detail.get('displayed_cost') if isinstance(detail, dict) else None
+        count, requested = current.get('verified'), current.get('requested')
+        if (type(cost) is int and cost > 0 and current.get('stage') == detail.get('code')
+                and type(count) is int and type(requested) is int and 0 <= count <= requested):
+            fights = [*fights, dict(current, cost=cost)]
+            spent += count * cost
+        else:
+            uncertain = True
     for batch in fights:
         count = batch.get('verified') if isinstance(batch, dict) else None
         requested = batch.get('requested', count) if isinstance(batch, dict) else None
@@ -185,14 +216,23 @@ def _care_result(record):
             uncertain = True
             continue
         verified += count
+        if batch is not prior_summary and 'started' in batch:
+            started, cost = batch['started'], batch.get('cost')
+            if type(started) is int and count <= started <= requested and type(cost) is int and cost > 0:
+                reserved += (started - count) * cost
+            else:
+                uncertain = True
         if requested != count or batch.get('issues'):
             uncertain = True
-    if not verified and record.get('spent'):
+    if not verified and spent:
         uncertain = True
-    text = f'已核实 {verified} 场，消耗 {record.get("spent") or 0} 理智'
+    text = f'已核实 {verified} 场，消耗 {spent} 理智'
     if type(record.get('remaining')) is int:
         text += f'，剩 {record["remaining"]}'
-    if uncertain:
+    if reserved:
+        uncertain = True
+        text += f'，另有 {reserved} 理智的结算待核实'
+    elif uncertain:
         text += '，部分批次待核实'
     return text, uncertain
 
@@ -223,14 +263,16 @@ def care_task(data, moment):
                              alerts=[_alert(f'care:result:{slot}', 'warn', f'{title} 代理结算待核实')])
             return _task('care', '早晚托管', 'ok', '已完成', f'{title} {summary}', updated=updated,
                          detail=next_text)
+        progress = ''
+        if record and any(record.get(k) for k in ('fights', 'spent', 'current', 'prior_attempt')):
+            progress = ' · ' + _care_result(record)[0]
         if state == 'running':
             return _task('care', '早晚托管', 'running', '运行中',
-                         f"{title} 进行中：{(record or {}).get('step') or '准备'}", updated=updated,
+                         f"{title} 进行中：{record.get('step') or '准备'}{progress}", updated=updated,
                          detail=next_text)
         if state in ('stopped', 'error', 'interrupted'):
             reason = (record or {}).get('error') or (record or {}).get('step') or '未知原因'
             message = f'{title} 已停止：{reason}'
-            progress = ' · ' + _care_result(record)[0] if record.get('fights') or record.get('spent') else ''
             return _task('care', '早晚托管', 'warn', '已停止', message + progress, updated=updated,
                          detail=next_text,
                          alerts=[_alert(f'care:failed:{slot}', 'warn', message)])
@@ -244,14 +286,36 @@ def care_task(data, moment):
         record = _read(base / expected / 'result.json')
         return evaluated(expected, record if isinstance(record, dict) else None)
 
+    start = _read(base / 'starts' / f'{expected}.json')
+    if (isinstance(start, dict) and start.get('action') == 'care'
+            and start.get('chapter') == expected):
+        title = _slot_short(expected)
+        updated = _stamp(start.get('updated'))
+        state = start.get('state')
+        error = str(start.get('error') or '')[:240]
+        if state in ('starting', 'retry') and start.get('pid_created') and identity_alive(start):
+            label = '等待重试' if state == 'retry' else '启动检查中'
+            message = f"{title} {label}（第 {start.get('attempt', '?')} 次）"
+            return _task('care', '早晚托管', 'running', label,
+                         f'{message} {error}'.rstrip(), updated=updated, detail=next_text)
+        if state == 'stopped':
+            message = f"{title} 启动后停止，{error or '原因不明'}"
+        elif state in ('starting', 'retry'):
+            message = f'{title} 启动进程已退出或身份无法核实，未发现执行结果'
+        else:
+            message = f'{title} 有启动记录，未发现执行结果'
+        return _task('care', '早晚托管', 'warn', '启动后停止' if state == 'stopped' else '结果不明',
+                     message, updated=updated, detail=next_text,
+                     alerts=[_alert(f'care:preflight:{expected}', 'warn', message)])
+
     # No record for the slot that should have run by now.
     overdue = moment >= appointment + CARE_MISSING_AFTER
     if overdue:
         title = _slot_short(expected)
-        return _task('care', '早晚托管', 'warn', '未执行', f'{title} 时段没有执行记录',
+        return _task('care', '早晚托管', 'warn', '未执行', f'{title} 时段没有启动或执行记录',
                      detail=next_text,
                      alerts=[_alert(f'care:missing:{expected}', 'warn',
-                                    f'{title} 时段没有执行记录')])
+                                    f'{title} 时段没有启动或执行记录')])
     latest_slot = duty.care_slot(appointment - dt.timedelta(hours=12))
     latest = _read(base / latest_slot / 'result.json')
     if isinstance(latest, dict):
@@ -281,6 +345,11 @@ def _shift_error(text):
     return None
 
 
+def _shift_job_disabled(data):
+    # A copied report or test fixture has no relation to this machine's scheduler.
+    return Path(data).resolve() == DATA.resolve() and sami_native.rotation_disabled()
+
+
 def shift_task(data, moment):
     base = Path(data) / 'shift243'
     state = _read(base / 'schedule.json')
@@ -292,6 +361,9 @@ def shift_task(data, moment):
                      updated=updated)
     if not state.get('enabled'):
         return _task('shift243', '基建 243 换班', 'info', '已停用', '自动排班已停用', updated=updated)
+    if _shift_job_disabled(data):
+        return _task('shift243', '基建 243 换班', 'info', '已停用',
+                     'Windows 换班计划任务已停用，保留原班表', updated=updated)
     timestamp = moment.timestamp()
     phase = duty.shift_phase(state, timestamp)
     label = {1: 'A', 2: 'B'}.get(state.get('active'), '?')
@@ -470,6 +542,17 @@ def sami_task(data, moment):
     base = Path(data) / 'sami'
     state = _read(base / 'state.json')
     resume = _read(base / 'resume.json')
+    parent = _read(base / 'supervisor.json')
+    if (isinstance(parent, dict) and parent.get('action') == 'supervisor'
+            and parent.get('chapter') == 'Sami' and identity_alive(parent)):
+        try:
+            stopped = (base / 'stop-current').stat().st_mtime_ns >= parent.get('session_ns', 0)
+        except FileNotFoundError:
+            stopped = False
+        if stopped or (base / 'STOP').exists():
+            return _task('sami', '银凇止境托管', 'info', '已停止', '已收到停止信号')
+        return _task('sami', '银凇止境托管', 'info', parent.get('label') or '等待恢复',
+                     parent.get('message') or '已释放设备，等待复核', updated=_stamp(parent.get('updated')))
     if not isinstance(state, dict) or not state:
         return _task('sami', '银凇止境托管', 'info', '未启用', '没有银凇止境记录')
     updated = _stamp(state.get('updated'))
@@ -511,6 +594,12 @@ def sami_task(data, moment):
             alerts.append(_alert('sami:save', 'warn', message))
     elif same_save and resume.get('live') and '等待空闲后复核原局' in message:
         severity, label = 'info', '等待让行'
+    elif (same_save and resume.get('recruit_retry') is True
+          and message.startswith('招募停滞，已复核')):
+        severity, label = 'info', '招募待续接'
+    elif (same_save and resume.get('network_retry') is True
+          and message.startswith('网络已恢复，已复核')):
+        severity, label = 'info', '重连待续接'
     elif kind == 'running':
         if identity_alive(state):
             message = {'StartExplore': '开始探索', 'MissionCompletedFlag': '上一场胜利',
@@ -521,6 +610,9 @@ def sami_task(data, moment):
         severity, label = 'warn', '进程已退出'
         alerts.append(_alert(f'sami:stale:{state.get("run_id") or "unknown"}', 'warn',
                              '状态为 running，但记录的工作进程已退出'))
+    elif kind == 'waiting':
+        severity, label = 'warn', '恢复待核实'
+        alerts.append(_alert('sami:waiting', 'warn', '未确认主循环仍在等待，请核实原局'))
     elif kind == 'blocked':
         severity, label = 'warn', '已阻塞'
         alerts.append(_alert('sami:blocked', 'warn',
@@ -528,6 +620,11 @@ def sami_task(data, moment):
     elif kind == 'error':
         severity, label = 'warn', '出错'
         alerts.append(_alert('sami:error', 'warn', f'出错：{message or "未知原因"}'))
+    elif kind == 'unverified' or (kind == 'done' and message == '本轮结束，复核入口'):
+        severity, label = 'warn', '结算未核实'
+        if kind == 'done':
+            message = '旧记录没有整局结算，请核对当前探索进度'
+        alerts.append(_alert('sami:unverified', 'warn', message))
     elif kind == 'done':
         severity, label = 'ok', '本轮结束'
     return _task('sami', '银凇止境托管', severity, label, message or '无消息',
@@ -559,7 +656,8 @@ def _next_events(data, moment):
     except Exception:  # pragma: no cover - defensive only
         pass
     shift = _read(Path(data) / 'shift243' / 'schedule.json')
-    if isinstance(shift, dict) and shift.get('enabled') and not (Path(data) / 'shift243' / 'PAUSE').exists():
+    if (isinstance(shift, dict) and shift.get('enabled')
+            and not (Path(data) / 'shift243' / 'PAUSE').exists() and not _shift_job_disabled(data)):
         try:
             item = duty.shift_next(shift, moment.timestamp())
         except Exception:  # pragma: no cover - defensive only

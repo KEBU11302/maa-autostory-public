@@ -69,6 +69,57 @@ class ProgressTests(unittest.TestCase):
         self.assertIn('待核实', task['message'])
         self.assertEqual(task['severity'], 'warn')
 
+    def test_care_interrupt_and_resume_keep_receipts_and_reserve_separate(self):
+        path = 'care/20261226-20/result.json'
+        partial = dict(verified=2, requested=5, stage='5-5', issues=[])
+        self.put(path, state='stopped', step='fight-01-5-5', current=partial,
+                 detail=dict(code='5-5', displayed_cost=18), spent=0, fights=[])
+        stopped = ops.care_task(self.data, self.now)
+        self.assertIn('已核实 2 场，消耗 36 理智', stopped['message'])
+        self.assertIn('待核实', stopped['message'])
+        prior = dict(summary=partial, verified_spent=36, unverified_reserved=18)
+        self.put(path, state='done', prior_attempt=prior, prior_budget=54, spent=72,
+                 fights=[dict(verified=4, requested=4)], remaining=176)
+        done = ops.care_task(self.data, self.now)
+        self.assertIn('已核实 6 场，消耗 108 理智', done['message'])
+        self.assertIn('18 理智的结算待核实', done['message'])
+        self.assertEqual(done['severity'], 'warn')
+
+    def test_care_reserves_only_started_unverified_runs_and_never_counts_twice(self):
+        batch = dict(stage='5-5', requested=5, started=3, verified=2)
+        current = dict(step='fight-01-5-5', current=batch, detail=dict(code='5-5', displayed_cost=18))
+        settled = dict(step='settled-01-5-5', spent=36, fights=[dict(batch,cost=18)])
+        prior = dict(prior_budget=54, prior_attempt=dict(summary=batch,verified_spent=36,unverified_reserved=18))
+        for record in (current, settled, prior):
+            message, warn = ops._care_result(record)
+            self.assertTrue(warn)
+            self.assertIn('已核实 2 场，消耗 36 理智，另有 18 理智的结算待核实', message)
+        self.assertIn('另有 36 理智', ops._care_result(dict(prior, **current))[0])
+        batch['started'] = 99
+        self.assertNotIn('另有', ops._care_result(current)[0])
+
+    def test_care_does_not_count_stale_current_after_settlement(self):
+        batch = dict(stage='4-2', requested=4, verified=4)
+        self.put('care/20261226-20/result.json', state='running', step='settled-01-4-2',
+                 fights=[batch], current=batch, spent=72, detail=dict(code='4-2', displayed_cost=18))
+        self.assertIn('已核实 4 场，消耗 72 理智', ops.care_task(self.data, self.now)['message'])
+
+    def test_preflight_owns_only_its_slot_and_cannot_override_a_result(self):
+        path = 'care/starts/20261226-20.json'
+        start = dict(self.claim, action='care', chapter='20261226-20', state='retry', attempt=2)
+        self.put(path, **start)
+        task = ops.care_task(self.data, self.now)
+        self.assertEqual(task['state_label'], '等待重试')
+        self.assertFalse(task['alerts'])
+        for state in ('retry', 'starting', 'finished'):
+            self.put(path, **dict(start, state=state, pid_created=-1))
+            self.assertEqual(ops.care_task(self.data, self.now)['state_label'], '结果不明')
+        self.put(path, **dict(start, chapter='20261226-08'))
+        self.assertEqual(ops.care_task(self.data, self.now)['state_label'], '未执行')
+        self.put(path, **dict(start, state='stopped'))
+        self.put('care/20261226-20/result.json', state='done')
+        self.assertEqual(ops.care_task(self.data, self.now)['state_label'], '已完成')
+
     def test_chained_error_not_replaced_by_subsequent_yield(self):
         log = ('2026-12-25T14:00:02 Traceback (most recent call last):\n'
                'ValueError: old\n\nTraceback (most recent call last):\n'
@@ -96,6 +147,27 @@ class ProgressTests(unittest.TestCase):
         self.put('sami/monitor.json', **{**fields, **extra})
         (self.data / 'sami/银凇实时进度.html').touch()
         return ops.sami_task(self.data, self.now)
+
+    def test_sami_recruit_wait_needs_matching_ticket(self):
+        self.put('sami/state.json', **self.claim, state='blocked', message='招募停滞，已复核密静林地')
+        self.put('sami/resume.json', run_id='other', floor='密静林地', recruit_retry=True)
+        self.assertEqual(ops.sami_task(self.data, self.now)['severity'], 'warn')
+        self.put('sami/resume.json', run_id=self.claim['run_id'], floor='密静林地', recruit_retry=True)
+        self.assertEqual(ops.sami_task(self.data, self.now)['state_label'], '招募待续接')
+
+    def test_sami_missing_settlement_including_legacy_done(self):
+        for state, message in [('unverified', '无整局结算'), ('done', '本轮结束，复核入口')]:
+            self.put('sami/state.json', **self.claim, state=state, message=message)
+            task = ops.sami_task(self.data, self.now)
+            self.assertEqual(task['state_label'], '结算未核实')
+            self.assertEqual(task['severity'], 'warn')
+
+    def test_network_handoff_requires_matching_save(self):
+        self.put('sami/state.json', **self.claim, state='blocked', message='网络已恢复，已复核密静林地')
+        self.put('sami/resume.json', run_id='other', floor='密静林地', network_retry=True)
+        self.assertEqual(ops.sami_task(self.data, self.now)['severity'], 'warn')
+        self.put('sami/resume.json', run_id=self.claim['run_id'], floor='密静林地', network_retry=True)
+        self.assertEqual(ops.sami_task(self.data, self.now)['state_label'], '重连待续接')
 
     def test_sami_only_counts_settled_battles(self):
         task = self.monitor()
@@ -143,6 +215,21 @@ class ProgressTests(unittest.TestCase):
     def test_missing_care_cannot_be_hidden_by_future_directory(self):
         self.put('care/20261227-08/result.json', state='done', spent=18)
         self.assertEqual(ops.care_task(self.data, self.now)['state_label'], '未执行')
+
+    def test_local_disabled_windows_job_overrides_saved_schedule_only_for_live_data(self):
+        due = self.now.timestamp() + 1800
+        self.put('shift243/schedule.json', active=1, enabled=True, mid_done=True,
+                 switch_at=due, rest_at=due + 1800)
+        def upcoming():
+            return [e['label'] for e in ops._next_events(self.data, self.now)]
+        with patch.object(ops.sami_native, 'rotation_disabled', return_value=True):
+            self.assertIn('基建换班', upcoming())
+            with patch.object(ops, 'DATA', self.data):
+                task = ops.shift_task(self.data, self.now)
+                self.assertEqual(task['state_label'], '已停用')
+                self.assertFalse(task['alerts'])
+                self.assertNotIn('基建换班', upcoming())
+                self.assertIn('早晚托管', upcoming())
 
     def test_only_acknowledged_current_stop_suppresses_failure(self):
         self.put('sami/state.json', state='blocked', message='已停止当前银凇连刷')
