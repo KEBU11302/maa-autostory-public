@@ -10,7 +10,13 @@ MAA 自动推图助手是面向《明日方舟》的 Windows 本地辅助工具�
 git clone https://github.com/KEBU11302/maa-autostory-public.git
 ```
 
-**v0.9.72 · [托管与连续探索](docs/OPERATIONS.md)**
+**源码更新 · [推图、日常与离线验证](docs/OPERATIONS.md#离线验证)**
+
+- 普通推图会保留混合搜索页中关卡和难度都匹配的作业，继续补搜其他来源。现场已经满星的关卡可跳过演习。旧关补打中断后优先处理尚未尝试的关卡。
+- 日常按材料库存分配批次，分开显示已核实消耗和开战后待核实的理智。银凇按普通节点敌人总数筛选经验，重连前等待内核停止并处理迟到的结算。
+- 下载后在 `AutoStory` 目录运行 `python -B -X utf8 verify_updates.py` 可执行不依赖 MAA 资源的离线测试。本轮更新只发布源码，桌面打包版本仍为 v0.9.72。
+
+**[托管与连续探索](docs/OPERATIONS.md)**
 
 - 双击 [打开值班台.cmd](AutoStory/打开值班台.cmd)，每 10 秒查看任务进度、代理核实场次和银凇战况。也可生成[离线快照](docs/OPERATIONS.md#生成离线快照)。
 - 在值班台打开[肉鸽复盘](docs/OPERATIONS.md#肉鸽复盘)，按关卡查看失败次数、结算难度、计划首发与换层异常。
