@@ -130,6 +130,10 @@ def search_extendable(meta):
     return (isinstance(meta,dict) and type(meta.get('pages')) is int and meta['pages']>0
             and not meta.get('exhausted') and meta.get('stop_reason') in ('eligible','limit','legacy_page_cap','page_cap'))
 
+
+def search_incomplete(meta):
+    return isinstance(meta,dict) and meta.get('stop_reason')=='source_incomplete'
+
 def box_is_stale(box,max_age=1800):
     try:
         at=datetime.fromisoformat(box['syncTime'])
@@ -553,15 +557,18 @@ class Runner:
                 record(code,mode,'skipped',reason='关卡理智消耗未知或超过本轮剩余预算');continue
             rank=getattr(self,'event_rank',None) or (pending_priority if pending_only else candidate_priority)
             eligible=sorted((x for x in stage['candidates'] if x['match']['status']!='blocked'),key=rank)
-            if not eligible:
+            search_meta=stage.get('search',{})
+            if not eligible and not search_extendable(search_meta):
                 log(f'{code} 无符合已有干员条件的作业，跳过')
-                record(code,mode,'skipped',reason='没有符合当前干员条件的候选作业',skip_kind='no_candidates');continue
+                partial=search_incomplete(search_meta)
+                record(code,mode,'skipped',reason='作业来源未全部查完，当前没有匹配项' if partial else '没有符合当前干员条件的候选作业',
+                       skip_kind='search_incomplete' if partial else 'no_candidates');continue
             self.current_code=code;self.current_mode=mode
             attempted.add(key)
             item=stage_entry(ledger,key,candidate_limit)
             stage_trials=item['practice_count'];candidate_cap=item['candidate_limit'];cleared=False
             start_trials=stage_trials
-            checked_ids=set();search_meta=stage.get('search',{});refills=0
+            checked_ids=set()
             while (eligible or search_extendable(search_meta)) and not formal_limit_reached(ledger):
                 check_stop()
                 if limit_reached(stage_trials,candidate_cap):break
@@ -569,7 +576,6 @@ class Runner:
                     record(code,mode,'deferred',reason='先给其他关卡演习机会，本轮稍后继续筛选')
                     break
                 if not eligible:
-                    refills+=1
                     log(f'{code} 当前候选已排除，继续检索后续作业页')
                     extra=self.store.search(code,mode=mode,exclude_ids=checked_ids,
                                             accept=lambda doc:match_for_run(doc)['status']!='blocked')
@@ -677,6 +683,13 @@ class Runner:
                     prepared=locate(self.nav,code,mode)
                     if prepared['state'] not in ('uncleared','partial','cleared'):
                         raise RuntimeError('定位后关卡状态不确定，未预留演习或理智')
+                    if prepared['state']=='cleared' and 'stars' in prepared:
+                        from .active_event import full_clear
+                        if not full_clear(prepared,code,mode):
+                            raise StateIntegrityError('现场星级或目标与通关标记不一致，未开战')
+                        record(code,mode,'already_cleared',reason='现场已确认满星，未消耗演习次数或理智')
+                        cleared=True
+                        break
                     if existing_only:
                         if prepared.get('code')!=code or prepared.get('mode')!=mode:
                             raise StateIntegrityError('定位的关卡或难度与计划不符')
@@ -800,9 +813,13 @@ class Runner:
                     record(code,mode,'stopped',job,str(exc),getattr(exc,'evidence',None));raise
             if not cleared and not (outcomes and outcomes[-1]['code']==code and
                     outcomes[-1]['mode']==mode and outcomes[-1]['result'] in ('deferred','skipped')):
-                reason='达到本关演习候选上限，先处理其他关卡' if limit_reached(stage_trials,candidate_cap) else '搜索范围内候选已检查完，未取得可正式执行的作业'
-                record(code,mode,'skipped',reason=reason,
-                       skip_kind='candidate_limit' if limit_reached(stage_trials,candidate_cap) else 'no_candidates')
+                if limit_reached(stage_trials,candidate_cap):
+                    reason,kind='达到本关演习候选上限，先处理其他关卡','candidate_limit'
+                elif search_incomplete(search_meta):
+                    reason,kind='作业来源未全部查完，已排除本次找到的候选','search_incomplete'
+                else:
+                    reason,kind='搜索范围内候选已检查完，未取得可正式执行的作业','no_candidates'
+                record(code,mode,'skipped',reason=reason,skip_kind=kind)
                 log(f'{code} {reason}')
             if cleared and not pending_only and not formal_limit_reached(ledger) and budget>0:
                 self.phase='scan'

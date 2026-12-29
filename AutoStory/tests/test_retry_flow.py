@@ -82,6 +82,36 @@ class RetryFlowTests(unittest.TestCase):
         self.assertIsNone(result['error'])
         self.assertEqual([(x[1],x[2]) for x in result['calls']],[(1,True),(1,False)])
 
+    def test_empty_extendable_page_still_searches_and_practices(self):
+        current=stage('DV-1',[])
+        current['search']={'pages':1,'exhausted':False,'stop_reason':'limit'}
+        result=self.execute([current],extra=[{'id':9,'preview':{'opers':[],'actions':[{'type':'SkillDaemon'}]}}])
+        self.assertIsNone(result['error'])
+        self.assertEqual([(c[1],c[2]) for c in result['calls']],[(9,True),(9,False)])
+        self.assertEqual(result['store'].search.call_count,1)
+
+    def test_incomplete_source_is_not_reported_as_exhaustion(self):
+        for ids in ([],[1]):
+            current=stage('DV-1',ids)
+            current['search']={'stop_reason':'source_incomplete'}
+            result=self.execute([current],{(1,True):PracticeFailure('loss')})
+            self.assertEqual(result['outcomes'][-1]['skip_kind'],'search_incomplete')
+            self.assertFalse(any(not c[2] for c in result['calls']))
+
+    def test_live_full_stars_saves_practice_and_paid_budget(self):
+        row=dict(code='DV-1',mode='normal',state='cleared',stars=3)
+        with patch('autostory.controller.locate',return_value=row):
+            result=self.execute([stage('DV-1',[1])])
+            self.assertIsNone(result['error'])
+            self.assertEqual(result['outcomes'][0]['result'],'already_cleared')
+            self.assertEqual(result['calls'],[])
+            self.assertEqual(result['ledger']['practice_count'],0)
+            self.assertEqual(result['ledger']['sanity'],200)
+            row['stars']=2
+            result=self.execute([stage('DV-1',[1])])
+            self.assertIsInstance(result['error'],StateIntegrityError)
+            self.assertEqual(result['calls'],[])
+
     def test_excluded_first_pages_refill_then_practice_new_job_before_formal(self):
         current=stage('DV-1',[1,2,3]);current['search']={'pages':3,'exhausted':False,'stop_reason':'eligible'}
         history=Mock();history.blocked.side_effect=lambda code,mode,job,*args: {'reason':'known loss'} if job<4 else None

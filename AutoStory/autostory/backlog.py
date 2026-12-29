@@ -131,6 +131,11 @@ def run_backlog(nav, runner, run_id=None):
                and a.get('sanity_reserved',0) > 0 for a in item['attempts']):
             blocked[key] = '本轮已发生正式作战失败，先处理其他关卡'
     targets = [s for s in targets if s['code']+':'+s['mode'] not in blocked]
+    # Keep the chapter/map order within each tier. After an interruption,
+    # give untouched stages their first turn before reopening tried ones.
+    if previous and previous['status'] != 'finished':
+        attempts = ledger.get('stages', {})
+        targets.sort(key=lambda s: attempts.get(s['code']+':'+s['mode'], {}).get('practice_count', 0) > 0)
     box = read_json(DATA/'operators.json', {})
     if targets and not (box.get('done') and box.get('own_opers')):
         box = runner.core.refresh_box()

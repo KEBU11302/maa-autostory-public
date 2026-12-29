@@ -10,6 +10,8 @@ def query_specs(catalog,code,mode):
     maps=[row for row in getattr(catalog,'maps',[]) if row.get('code')==code]
     info=stage_info(code,mode)
     internal=sorted({row['stageId'].split('#')[0].removesuffix('_perm') for row in maps if row.get('stageId')})
+    if isinstance(info.get('stage_id'),str) and info['stage_id']:
+        internal=sorted(set(internal) | {info['stage_id'].split('#')[0].removesuffix('_perm')})
     names=sorted({row['name'] for row in maps if row.get('name') and row['name']!=code})
     singles=[('text',{'document':code})]
     singles += [('stage',{'levelKeyword':value}) for value in internal]
@@ -19,6 +21,7 @@ def query_specs(catalog,code,mode):
     if info.get('kind')=='main' and str(chapter).isdigit():
         n=int(chapter);set_terms.append(f'第{n}章')
         chinese={0:'零',1:'一',2:'二',3:'三',4:'四',5:'五',6:'六',7:'七',8:'八',9:'九',10:'十',11:'十一',12:'十二',13:'十三',14:'十四',15:'十五',16:'十六'}
+        if 17 <= n <= 19:chinese[n]='十'+chinese[n-10]
         if n in chinese:set_terms.append('第'+chinese[n]+'章')
     seen=set();specs=[]
     for kind,params in singles+[('set',{'keyword':term}) for term in set_terms]:
@@ -107,12 +110,24 @@ def complete_search(store,code,limit=None,mode='normal',accept=None,force=False,
             if rows:signatures.add(signature)
             meta['pages']+=1;q['pages']+=1;q['rows']+=len(rows);q['total']=payload.get('total')
             if kind=='stage':
-                known=[]
+                matching=[]
                 for row in rows:
-                    try:known.append(store.catalog.code(json.loads(row.get('content','{}')).get('stage_name')))
-                    except (ValueError,TypeError,AttributeError):pass
-                if any(value!=code for value in known):
-                    q['error']='关卡筛选未被服务端准确采用，保留关键词补搜结果';meta['errors'].append(q['error']);persist();return
+                    try:
+                        preview=row.get('preview') or json.loads(row.get('content','{}'))
+                        if store.catalog.code(preview.get('stage_name'))==code:
+                            matching.append(row)
+                    except (ValueError,TypeError,AttributeError):
+                        meta['malformed']+=1
+                if len(matching)!=len(rows):
+                    # Never page through an unfiltered feed. The verified subset
+                    # still passes the usual difficulty and roster checks in add().
+                    q['error']='关卡筛选未被服务端准确采用，保留匹配项并按关键词补搜'
+                    q['matched_rows']=len(matching)
+                    meta['errors'].append(q['error'])
+                    if matching:
+                        yield matching,q
+                    persist()
+                    return
             yield rows,q
             if not nxt:q['complete']=True;persist();return
             page+=1;persist();time.sleep(.15)

@@ -171,6 +171,21 @@ class Backlog(TestCase):
         self.assertEqual(b.budget(state,self.config)['sanity'],42)
         self.assertEqual(b.budget(state,self.config)['practice_count'],2)
 
+    def test_resume_gives_untried_stages_a_turn_without_resetting_budget(self):
+        first, fresh = row('M8-6'), row('R8-9')
+        self.prepare(first, fresh)
+        ledger = b.budget(None, self.config)
+        ledger.update(sanity=42, practice_count=1, stages={'M8-6:raid':dict(
+            practice_count=1, candidate_limit=None, attempts=[dict(
+                job_id=7, job_sha='job7', team_sha='team', phase='practice_failed')])})
+        write_json(self.root/'backlog.json',dict(status='stopped',budget=ledger,results={}))
+        self.find.side_effect = [fresh, first]
+        self.execute()
+        calls = self.runner.run.call_args_list
+        self.assertEqual([c.kwargs['target'][0] for c in calls], ['R8-9','M8-6'])
+        self.assertEqual(calls[0].kwargs['budget_state']['sanity'], 42)
+        self.assertEqual(calls[1].kwargs['budget_state']['practice_count'], 1)
+
     def test_ambiguous_paid_attempt_never_reissued(self):
         for phase in b.UNRESOLVED:
             ledger=b.budget(None, self.config)

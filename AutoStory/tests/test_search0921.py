@@ -50,6 +50,23 @@ class CompleteSearchTests(unittest.TestCase):
         self.store.get.return_value=page([row(1,difficulty=1),row(2,stage_name='other'),row(3)])
         self.assertEqual([r['id'] for r in self.run_search()],[3])
 
+    def test_mixed_stage_page_salvages_exact_matches_and_continues_text_only(self):
+        self.store.get.side_effect=[page([row(1,stage_name='other'),row(2),row(3,difficulty=1)],True),
+                                    page([row(2),row(4)])]
+        found=self.run_search(first_stage='internal_8')
+        self.assertEqual(sorted(r['id'] for r in found),[2,4])
+        self.assertEqual(self.store.get.call_count,2)
+        self.assertEqual(self.store.get.call_args.args[1]['document'],'R8-9')
+        self.assertEqual(self.coverage()['stop_reason'],'source_incomplete')
+        self.assertEqual(self.coverage()['queries'][0]['matched_rows'],2)
+
+    def test_chapter_17_catalog_id_and_chinese_collection_without_map_alias(self):
+        info=dict(kind='main',chapter='17',stage_id='main_17-15_perm#f#')
+        with patch.object(search,'stage_info',return_value=info):
+            specs=QUERY_SPECS(self.store.catalog,'17-15','normal')
+        self.assertIn(('set',{'keyword':'第十七章'}),specs)
+        self.assertIn(('stage',{'levelKeyword':'main_17-15'}),specs)
+
     def test_ignored_stage_filter_does_not_scan_global_database(self):
         self.mocks[4].return_value=[('stage',{'levelKeyword':'internal_8'}),('text',{'document':'R8-9'})]
         self.store.get.side_effect=[page([row(1,stage_name='other')],True),page([row(2)])]
